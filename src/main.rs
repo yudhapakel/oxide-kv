@@ -96,7 +96,14 @@ async fn handle_client(
 async fn execute_command(args: &[String], db: &Db, aof: &Aof) -> Value {
     let cmd = args[0].to_uppercase();
     match cmd.as_str() {
-        "PING" => {
+                "ECHO" => {
+            if args.len() != 2 {
+                Value::Error("wrong number of arguments for 'echo' command".to_string())
+            } else {
+                Value::BulkString(args[1].clone())
+            }
+        }
+"PING" => {
             if args.len() > 1 {
                 Value::BulkString(args[1].clone())
             } else {
