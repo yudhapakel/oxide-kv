@@ -82,19 +82,23 @@ impl Db {
     }
 
     pub async fn incr(&self, key: String) -> Result<i64, &'static str> {
+        self.incrby(key, 1).await
+    }
+
+    pub async fn incrby(&self, key: String, delta: i64) -> Result<i64, &'static str> {
         let mut map = self.entries.write().await;
         if let Some(entry) = map.get_mut(&key) {
             if entry.is_expired() {
-                entry.value = "1".to_string();
+                entry.value = delta.to_string();
                 entry.expires_at = None;
-                return Ok(1);
+                return Ok(delta);
             }
             let mut num: i64 = entry
                 .value
                 .parse()
                 .map_err(|_| "value is not an integer or out of range")?;
             num = num
-                .checked_add(1)
+                .checked_add(delta)
                 .ok_or("increment or decrement would overflow")?;
             entry.value = num.to_string();
             Ok(num)
@@ -102,11 +106,11 @@ impl Db {
             map.insert(
                 key,
                 Entry {
-                    value: "1".to_string(),
+                    value: delta.to_string(),
                     expires_at: None,
                 },
             );
-            Ok(1)
+            Ok(delta)
         }
     }
 

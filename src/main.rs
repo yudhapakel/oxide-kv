@@ -170,6 +170,22 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof) -> Value {
                 }
             }
         }
+        "INCRBY" => {
+            if args.len() != 3 {
+                Value::Error("wrong number of arguments for 'incrby' command".to_string())
+            } else {
+                match args[2].parse::<i64>() {
+                    Ok(delta) => match db.incrby(args[1].clone(), delta).await {
+                        Ok(val) => {
+                            let _ = aof.append_command(args).await;
+                            Value::Integer(val)
+                        }
+                        Err(err) => Value::Error(err.to_string()),
+                    },
+                    Err(_) => Value::Error("value is not an integer or out of range".to_string()),
+                }
+            }
+        }
         "DECR" => {
             if args.len() != 2 {
                 Value::Error("wrong number of arguments for 'decr' command".to_string())
