@@ -315,6 +315,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incrby_works() {
+        let db = Db::new();
+        // Test basic INCRBY
+        assert_eq!(db.incrby("counter".into(), 5).await.unwrap(), 5);
+        assert_eq!(db.incrby("counter".into(), 3).await.unwrap(), 8);
+        // Test negative delta
+        assert_eq!(db.incrby("counter".into(), -2).await.unwrap(), 6);
+        // Test starting from non-existing key with negative delta
+        assert_eq!(db.incrby("neg".into(), -10).await.unwrap(), -10);
+        assert_eq!(db.incrby("neg".into(), 5).await.unwrap(), -5);
+    }
+
+    #[tokio::test]
     async fn keys_glob_matching_and_expiration_work() {
         let db = Db::new();
         db.mset(&[
