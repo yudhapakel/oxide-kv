@@ -115,31 +115,37 @@ impl Db {
     }
 
     pub async fn decr(&self, key: String) -> Result<i64, &'static str> {
+        self.decrby(key, 1).await
+    }
+
+    pub async fn decrby(&self, key: String, delta: i64) -> Result<i64, &'static str> {
         let mut map = self.entries.write().await;
         if let Some(entry) = map.get_mut(&key) {
             if entry.is_expired() {
-                entry.value = "-1".to_string();
+                let val = -delta;
+                entry.value = val.to_string();
                 entry.expires_at = None;
-                return Ok(-1);
+                return Ok(val);
             }
             let mut num: i64 = entry
                 .value
                 .parse()
                 .map_err(|_| "value is not an integer or out of range")?;
             num = num
-                .checked_sub(1)
+                .checked_sub(delta)
                 .ok_or("increment or decrement would overflow")?;
             entry.value = num.to_string();
             Ok(num)
         } else {
+            let val = -delta;
             map.insert(
                 key,
                 Entry {
-                    value: "-1".to_string(),
+                    value: val.to_string(),
                     expires_at: None,
                 },
             );
-            Ok(-1)
+            Ok(val)
         }
     }
 
@@ -312,6 +318,14 @@ mod tests {
         assert_eq!(db.persist("hits").await, 1);
         assert_eq!(db.ttl("hits").await, -1);
         assert_eq!(db.persist("hits").await, 0);
+    }
+
+    #[tokio::test]
+    async fn decrby_works() {
+        let db = Db::new();
+        assert_eq!(db.decrby("counter".to_string(), 5).await.unwrap(), -5);
+        assert_eq!(db.decrby("counter".to_string(), 3).await.unwrap(), -8);
+        assert_eq!(db.decr("counter".to_string()).await.unwrap(), -9);
     }
 
     #[tokio::test]
