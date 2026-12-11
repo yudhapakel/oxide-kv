@@ -259,6 +259,50 @@ impl Db {
         }
         results
     }
+
+    pub async fn strlen(&self, key: &str) -> i64 {
+        let mut map = self.entries.write().await;
+        if let Some(entry) = map.get(key) {
+            if entry.is_expired() {
+                map.remove(key);
+                0
+            } else {
+                entry.value.len() as i64
+            }
+        } else {
+            0
+        }
+    }
+
+    pub async fn append(&self, key: String, val: String) -> i64 {
+        let mut map = self.entries.write().await;
+        if let Some(entry) = map.get_mut(&key) {
+            if entry.is_expired() {
+                let len = val.len() as i64;
+                map.insert(
+                    key,
+                    Entry {
+                        value: val,
+                        expires_at: None,
+                    },
+                );
+                len
+            } else {
+                entry.value.push_str(&val);
+                entry.value.len() as i64
+            }
+        } else {
+            let len = val.len() as i64;
+            map.insert(
+                key,
+                Entry {
+                    value: val,
+                    expires_at: None,
+                },
+            );
+            len
+        }
+    }
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -356,5 +400,28 @@ mod tests {
         assert_eq!(db.keys("user:?").await, vec!["user:1", "user:2"]);
         assert_eq!(db.keys("*").await, vec!["session:9", "user:1", "user:2"]);
         assert_eq!(db.dbsize().await, 3);
+    }
+
+    #[tokio::test]
+    async fn strlen_and_append_work() {
+        let db = Db::new();
+        // STRLEN on non-existing key returns 0
+        assert_eq!(db.strlen("mystr").await, 0);
+
+        // APPEND to non-existing key creates it
+        assert_eq!(db.append("mystr".into(), "Hello".into()).await, 5);
+        assert_eq!(db.strlen("mystr").await, 5);
+        assert_eq!(db.get("mystr").await, Some("Hello".into()));
+
+        // APPEND to existing key appends value
+        assert_eq!(db.append("mystr".into(), " World".into()).await, 11);
+        assert_eq!(db.strlen("mystr").await, 11);
+        assert_eq!(db.get("mystr").await, Some("Hello World".into()));
+
+        // Test expired key behavior
+        db.set_with_ttl("temp_str".into(), "abc".into(), Some(0)).await;
+        assert_eq!(db.strlen("temp_str").await, 0);
+        assert_eq!(db.append("temp_str".into(), "xyz".into()).await, 3);
+        assert_eq!(db.get("temp_str").await, Some("xyz".into()));
     }
 }

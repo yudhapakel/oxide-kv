@@ -139,6 +139,22 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof) -> Value {
                 }
             }
         }
+        "STRLEN" => {
+            if args.len() != 2 {
+                Value::Error("wrong number of arguments for 'strlen' command".to_string())
+            } else {
+                Value::Integer(db.strlen(&args[1]).await)
+            }
+        }
+        "APPEND" => {
+            if args.len() != 3 {
+                Value::Error("wrong number of arguments for 'append' command".to_string())
+            } else {
+                let len = db.append(args[1].clone(), args[2].clone()).await;
+                let _ = aof.append_command(args).await;
+                Value::Integer(len)
+            }
+        }
         "DEL" => {
             if args.len() < 2 {
                 Value::Error("wrong number of arguments for 'del' command".to_string())
