@@ -260,6 +260,28 @@ impl Db {
         results
     }
 
+    pub async fn len(&self) -> usize {
+        self.entries.read().await.len()
+    }
+
+    pub async fn stats_snapshot(&self) -> (usize, usize, usize, usize) {
+        let entries = self.entries.read().await;
+        let mut total = 0usize;
+        let mut expired = 0usize;
+        let mut active = 0usize;
+        let mut size = 0usize;
+        for entry in entries.values() {
+            total += 1;
+            if entry.is_expired() {
+                expired += 1;
+            } else {
+                active += 1;
+                size += entry.value.len();
+            }
+        }
+        (total, expired, active, size)
+    }
+
     pub async fn strlen(&self, key: &str) -> i64 {
         let mut map = self.entries.write().await;
         if let Some(entry) = map.get(key) {

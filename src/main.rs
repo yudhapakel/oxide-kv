@@ -1,6 +1,7 @@
 mod aof;
 mod db;
 mod resp;
+mod stats;
 
 use aof::Aof;
 use bytes::BytesMut;
