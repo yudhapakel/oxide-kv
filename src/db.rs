@@ -42,16 +42,10 @@ impl Db {
     }
 
     pub async fn get(&self, key: &str) -> Option<String> {
-        let mut map = self.entries.write().await;
-        if let Some(entry) = map.get(key) {
-            if entry.is_expired() {
-                map.remove(key);
-                None
-            } else {
-                Some(entry.value.clone())
-            }
-        } else {
-            None
+        let map = self.entries.read().await;
+        match map.get(key) {
+            Some(entry) if !entry.is_expired() => Some(entry.value.clone()),
+            _ => None,
         }
     }
 
@@ -59,21 +53,21 @@ impl Db {
         let mut map = self.entries.write().await;
         let mut count = 0;
         for key in keys {
-            if map.remove(key).is_some() {
-                count += 1;
+            if let Some(entry) = map.remove(key) {
+                if !entry.is_expired() {
+                    count += 1;
+                }
             }
         }
         count
     }
 
     pub async fn exists(&self, keys: &[String]) -> i64 {
-        let mut map = self.entries.write().await;
+        let map = self.entries.read().await;
         let mut count = 0;
         for key in keys {
             if let Some(entry) = map.get(key) {
-                if entry.is_expired() {
-                    map.remove(key);
-                } else {
+                if !entry.is_expired() {
                     count += 1;
                 }
             }
@@ -186,10 +180,9 @@ impl Db {
     }
 
     pub async fn ttl(&self, key: &str) -> i64 {
-        let mut map = self.entries.write().await;
+        let map = self.entries.read().await;
         if let Some(entry) = map.get(key) {
             if entry.is_expired() {
-                map.remove(key);
                 -2
             } else if let Some(exp) = entry.expires_at {
                 let remaining = exp.saturating_duration_since(Instant::now());
@@ -203,12 +196,11 @@ impl Db {
     }
 
     pub async fn keys(&self, pattern: &str) -> Vec<String> {
-        let mut map = self.entries.write().await;
-        map.retain(|_, entry| !entry.is_expired());
+        let map = self.entries.read().await;
         let mut matched: Vec<String> = map
-            .keys()
-            .filter(|k| glob_match(pattern, k))
-            .cloned()
+            .iter()
+            .filter(|(k, e)| !e.is_expired() && glob_match(pattern, k))
+            .map(|(k, _)| k.clone())
             .collect();
         matched.sort();
         matched
@@ -222,9 +214,8 @@ impl Db {
     }
 
     pub async fn dbsize(&self) -> i64 {
-        let mut map = self.entries.write().await;
-        map.retain(|_, entry| !entry.is_expired());
-        map.len() as i64
+        let map = self.entries.read().await;
+        map.values().filter(|e| !e.is_expired()).count() as i64
     }
 
     pub async fn flushdb(&self) {
@@ -246,22 +237,13 @@ impl Db {
     }
 
     pub async fn mget(&self, keys: &[String]) -> Vec<Option<String>> {
-        let mut map = self.entries.write().await;
-        let mut results = Vec::with_capacity(keys.len());
-
-        for key in keys {
-            if let Some(entry) = map.get(key) {
-                if entry.is_expired() {
-                    map.remove(key);
-                    results.push(None);
-                } else {
-                    results.push(Some(entry.value.clone()));
-                }
-            } else {
-                results.push(None);
-            }
-        }
-        results
+        let map = self.entries.read().await;
+        keys.iter()
+            .map(|key| match map.get(key) {
+                Some(entry) if !entry.is_expired() => Some(entry.value.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub async fn len(&self) -> usize {
@@ -287,10 +269,9 @@ impl Db {
     }
 
     pub async fn strlen(&self, key: &str) -> i64 {
-        let mut map = self.entries.write().await;
+        let map = self.entries.read().await;
         if let Some(entry) = map.get(key) {
             if entry.is_expired() {
-                map.remove(key);
                 0
             } else {
                 entry.value.len() as i64
@@ -421,6 +402,31 @@ mod tests {
             db.decrby("x".into(), i64::MIN).await,
             Err("increment or decrement would overflow")
         );
+    }
+
+    #[tokio::test]
+    async fn del_on_expired_key_returns_zero() {
+        let db = Db::new();
+        db.set_with_ttl("x".into(), "v".into(), Some(0)).await;
+        db.set("y".into(), "v".into()).await;
+        assert_eq!(db.del(&["x".to_string(), "y".to_string()]).await, 1);
+        assert_eq!(db.del(&["x".to_string()]).await, 0);
+        assert_eq!(db.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn reads_of_expired_key_return_none_without_mutation() {
+        let db = Db::new();
+        db.set_with_ttl("x".into(), "v".into(), Some(0)).await;
+        assert_eq!(db.get("x").await, None);
+        assert_eq!(db.mget(&["x".to_string()]).await, vec![None]);
+        assert_eq!(db.exists(&["x".to_string()]).await, 0);
+        assert_eq!(db.ttl("x").await, -2);
+        assert_eq!(db.strlen("x").await, 0);
+        assert_eq!(db.dbsize().await, 0);
+        // Physical cleanup is left to the reaper.
+        assert_eq!(db.len().await, 1);
+        assert_eq!(db.purge_expired().await, 1);
     }
 
     #[tokio::test]
