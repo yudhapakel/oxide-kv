@@ -122,7 +122,9 @@ impl Db {
         let mut map = self.entries.write().await;
         if let Some(entry) = map.get_mut(&key) {
             if entry.is_expired() {
-                let val = -delta;
+                let val = 0_i64
+                    .checked_sub(delta)
+                    .ok_or("increment or decrement would overflow")?;
                 entry.value = val.to_string();
                 entry.expires_at = None;
                 return Ok(val);
@@ -137,7 +139,9 @@ impl Db {
             entry.value = num.to_string();
             Ok(num)
         } else {
-            let val = -delta;
+            let val = 0_i64
+                .checked_sub(delta)
+                .ok_or("increment or decrement would overflow")?;
             map.insert(
                 key,
                 Entry {
@@ -392,6 +396,31 @@ mod tests {
         assert_eq!(db.decrby("counter".to_string(), 5).await.unwrap(), -5);
         assert_eq!(db.decrby("counter".to_string(), 3).await.unwrap(), -8);
         assert_eq!(db.decr("counter".to_string()).await.unwrap(), -9);
+    }
+
+    #[tokio::test]
+    async fn decrby_i64_min_does_not_panic() {
+        let db = Db::new();
+        // New key
+        assert_eq!(
+            db.decrby("k".into(), i64::MIN).await,
+            Err("increment or decrement would overflow")
+        );
+        assert_eq!(db.get("k").await, None);
+        // Existing key
+        db.set("e".into(), "0".into()).await;
+        assert_eq!(
+            db.decrby("e".into(), i64::MIN).await,
+            Err("increment or decrement would overflow")
+        );
+        assert_eq!(db.get("e").await.as_deref(), Some("0"));
+        // Expired key
+        db.set_with_ttl("x".into(), "5".into(), Some(0)).await;
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(
+            db.decrby("x".into(), i64::MIN).await,
+            Err("increment or decrement would overflow")
+        );
     }
 
     #[tokio::test]

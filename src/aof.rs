@@ -113,6 +113,22 @@ impl Aof {
                     let _ = db.decr(parts[1].clone()).await;
                     count += 1;
                 }
+                "INCRBY" if parts.len() == 3 => {
+                    if let Ok(delta) = parts[2].parse::<i64>() {
+                        let _ = db.incrby(parts[1].clone(), delta).await;
+                        count += 1;
+                    }
+                }
+                "DECRBY" if parts.len() == 3 => {
+                    if let Ok(delta) = parts[2].parse::<i64>() {
+                        let _ = db.decrby(parts[1].clone(), delta).await;
+                        count += 1;
+                    }
+                }
+                "APPEND" if parts.len() == 3 => {
+                    db.append(parts[1].clone(), parts[2].clone()).await;
+                    count += 1;
+                }
                 "EXPIRE" if parts.len() == 3 => {
                     if let Ok(sec) = parts[2].parse::<u64>() {
                         db.expire(&parts[1], sec).await;
@@ -177,6 +193,41 @@ mod tests {
         assert_eq!(db.get("a").await.as_deref(), Some("1"));
         assert_eq!(db.get("b").await.as_deref(), Some("two words"));
         assert_eq!(db.ttl("a").await, -1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn replays_incrby_decrby_and_append() {
+        let path = std::env::temp_dir().join(format!(
+            "oxide_kv_test_incr_{}.aof",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        {
+            let aof = Aof::new(&path).await.unwrap();
+            for cmd in [
+                vec!["INCRBY", "c", "10"],
+                vec!["INCRBY", "c", "5"],
+                vec!["DECRBY", "c", "3"],
+                vec!["DECRBY", "d", "7"],
+                vec!["APPEND", "s", "hello"],
+                vec!["APPEND", "s", " world"],
+            ] {
+                let args: Vec<String> = cmd.into_iter().map(String::from).collect();
+                aof.append_command(&args).await.unwrap();
+            }
+        }
+
+        let db = Db::new();
+        let replayed = Aof::load(&path, &db).await.unwrap();
+        assert_eq!(replayed, 6);
+        assert_eq!(db.get("c").await.as_deref(), Some("12"));
+        assert_eq!(db.get("d").await.as_deref(), Some("-7"));
+        assert_eq!(db.get("s").await.as_deref(), Some("hello world"));
 
         let _ = std::fs::remove_file(&path);
     }
