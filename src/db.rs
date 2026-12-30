@@ -1,12 +1,52 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
-#[derive(Clone)]
+/// Eviction strategy applied when memory or key capacity limits are exceeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvictionPolicy {
+    /// Prioritize evicting keys with an explicit TTL (nearest expiration first),
+    /// falling back to least recently accessed (LRU) if no volatile keys remain.
+    VolatileTtl,
+    /// Evict least recently accessed keys among those that have an explicit TTL.
+    VolatileLru,
+    /// Evict least recently accessed keys across the entire keyspace.
+    AllKeysLru,
+}
+
+/// Runtime capacity and eviction configuration for [`Db`].
+#[derive(Clone, Copy, Debug)]
+pub struct DbConfig {
+    pub max_memory_bytes: Option<usize>,
+    pub max_keys: Option<usize>,
+    pub eviction_policy: EvictionPolicy,
+}
+
+impl Default for DbConfig {
+    fn default() -> Self {
+        Self {
+            max_memory_bytes: None,
+            max_keys: None,
+            eviction_policy: EvictionPolicy::VolatileTtl,
+        }
+    }
+}
+
+/// Point-in-time representation of an active keyspace entry for RDB snapshotting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotEntry {
+    pub key: String,
+    pub value: String,
+    pub remaining_ttl: Option<Duration>,
+}
+
 struct Entry {
     value: String,
     expires_at: Option<Instant>,
+    /// Logical access timestamp updated atomically under a read lock (zero lock upgrades).
+    last_accessed: AtomicU64,
 }
 
 impl Entry {
@@ -17,18 +57,222 @@ impl Entry {
             false
         }
     }
+
+    fn touch(&self, clock: &AtomicU64) {
+        let tick = clock.fetch_add(1, Ordering::Relaxed) + 1;
+        self.last_accessed.store(tick, Ordering::Relaxed);
+    }
+
+    fn last_access_tick(&self) -> u64 {
+        self.last_accessed.load(Ordering::Relaxed)
+    }
+}
+
+fn entry_memory_bytes(key_len: usize, value_len: usize) -> usize {
+    key_len + value_len + std::mem::size_of::<Entry>()
+}
+
+struct DbInner {
+    entries: HashMap<String, Entry>,
+    used_memory: usize,
+}
+
+impl DbInner {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            used_memory: 0,
+        }
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: String,
+        value: String,
+        expires_at: Option<Instant>,
+        tick: u64,
+    ) {
+        let key_len = key.len();
+        let new_bytes = entry_memory_bytes(key_len, value.len());
+        if let Some(old) = self.entries.insert(
+            key,
+            Entry {
+                value,
+                expires_at,
+                last_accessed: AtomicU64::new(tick),
+            },
+        ) {
+            let old_bytes = entry_memory_bytes(key_len, old.value.len());
+            self.used_memory = self.used_memory.saturating_sub(old_bytes);
+        }
+        self.used_memory = self.used_memory.saturating_add(new_bytes);
+    }
+
+    fn remove_entry(&mut self, key: &str) -> Option<Entry> {
+        if let Some(old) = self.entries.remove(key) {
+            let old_bytes = entry_memory_bytes(key.len(), old.value.len());
+            self.used_memory = self.used_memory.saturating_sub(old_bytes);
+            Some(old)
+        } else {
+            None
+        }
+    }
+
+    fn purge_expired_inner(&mut self) -> usize {
+        let before = self.entries.len();
+        let mut freed = 0usize;
+        self.entries.retain(|k, entry| {
+            if entry.is_expired() {
+                freed = freed.saturating_add(entry_memory_bytes(k.len(), entry.value.len()));
+                false
+            } else {
+                true
+            }
+        });
+        self.used_memory = self.used_memory.saturating_sub(freed);
+        before - self.entries.len()
+    }
+
+    fn is_over_limit(&self, config: &DbConfig) -> bool {
+        if let Some(max_mem) = config.max_memory_bytes {
+            if self.used_memory > max_mem {
+                return true;
+            }
+        }
+        if let Some(max_keys) = config.max_keys {
+            if self.entries.len() > max_keys {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn select_victim(&self, policy: EvictionPolicy, protected_key: Option<&str>) -> Option<String> {
+        let is_eligible = |k: &String| protected_key.is_none_or(|p| k.as_str() != p);
+
+        match policy {
+            EvictionPolicy::VolatileTtl => {
+                // Prioritize keys with an explicit TTL (earliest expiration first, tie-break LRU).
+                let volatile_victim = self
+                    .entries
+                    .iter()
+                    .filter(|(k, e)| is_eligible(k) && e.expires_at.is_some())
+                    .min_by_key(|(_, e)| (e.expires_at.unwrap(), e.last_access_tick()))
+                    .map(|(k, _)| k.clone());
+
+                if volatile_victim.is_some() {
+                    return volatile_victim;
+                }
+
+                // Fall back to all-keys LRU if no volatile keys remain.
+                self.entries
+                    .iter()
+                    .filter(|(k, _)| is_eligible(k))
+                    .min_by_key(|(_, e)| e.last_access_tick())
+                    .map(|(k, _)| k.clone())
+            }
+            EvictionPolicy::VolatileLru => self
+                .entries
+                .iter()
+                .filter(|(k, e)| is_eligible(k) && e.expires_at.is_some())
+                .min_by_key(|(_, e)| e.last_access_tick())
+                .map(|(k, _)| k.clone()),
+            EvictionPolicy::AllKeysLru => self
+                .entries
+                .iter()
+                .filter(|(k, _)| is_eligible(k))
+                .min_by_key(|(_, e)| e.last_access_tick())
+                .map(|(k, _)| k.clone()),
+        }
+    }
+
+    fn evict_if_needed(&mut self, config: &DbConfig, protected_key: Option<&str>) -> usize {
+        if !self.is_over_limit(config) {
+            return 0;
+        }
+
+        // First reclaim already-expired keys before evicting live entries.
+        let mut evicted = self.purge_expired_inner();
+
+        while self.is_over_limit(config) {
+            let Some(victim) = self.select_victim(config.eviction_policy, protected_key) else {
+                break;
+            };
+            if self.remove_entry(&victim).is_some() {
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+
+        evicted
+    }
 }
 
 #[derive(Clone)]
 pub struct Db {
-    entries: Arc<RwLock<HashMap<String, Entry>>>,
+    inner: Arc<RwLock<DbInner>>,
+    access_clock: Arc<AtomicU64>,
+    config: DbConfig,
 }
 
 impl Db {
+    #[allow(dead_code)]
     pub fn new() -> Self {
+        Self::with_config(DbConfig::default())
+    }
+
+    pub fn with_config(config: DbConfig) -> Self {
         Db {
-            entries: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(RwLock::new(DbInner::new())),
+            access_clock: Arc::new(AtomicU64::new(0)),
+            config,
         }
+    }
+
+    fn next_tick(&self) -> u64 {
+        self.access_clock.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    #[allow(dead_code)]
+    pub async fn used_memory(&self) -> usize {
+        self.inner.read().await.used_memory
+    }
+
+    /// Capture a point-in-time snapshot of all non-expired keys under a brief read lock.
+    pub async fn snapshot_entries(&self) -> Vec<SnapshotEntry> {
+        let inner = self.inner.read().await;
+        let now = Instant::now();
+        let mut snapshot = Vec::with_capacity(inner.entries.len());
+        for (key, entry) in &inner.entries {
+            if let Some(exp) = entry.expires_at {
+                if now >= exp {
+                    continue;
+                }
+                snapshot.push(SnapshotEntry {
+                    key: key.clone(),
+                    value: entry.value.clone(),
+                    remaining_ttl: Some(exp.saturating_duration_since(now)),
+                });
+            } else {
+                snapshot.push(SnapshotEntry {
+                    key: key.clone(),
+                    value: entry.value.clone(),
+                    remaining_ttl: None,
+                });
+            }
+        }
+        snapshot
+    }
+
+    /// Restore an entry loaded from an RDB snapshot with sub-second TTL precision.
+    pub async fn restore_snapshot_entry(&self, entry: SnapshotEntry) {
+        let mut inner = self.inner.write().await;
+        let expires_at = entry.remaining_ttl.map(|d| Instant::now() + d);
+        let tick = self.next_tick();
+        let key_ref = entry.key.clone();
+        inner.insert_entry(entry.key, entry.value, expires_at, tick);
+        inner.evict_if_needed(&self.config, Some(&key_ref));
     }
 
     pub async fn set(&self, key: String, value: String) {
@@ -36,24 +280,30 @@ impl Db {
     }
 
     pub async fn set_with_ttl(&self, key: String, value: String, ttl_secs: Option<u64>) {
-        let mut map = self.entries.write().await;
+        let mut inner = self.inner.write().await;
         let expires_at = ttl_secs.map(|sec| Instant::now() + Duration::from_secs(sec));
-        map.insert(key, Entry { value, expires_at });
+        let tick = self.next_tick();
+        let key_copy = key.clone();
+        inner.insert_entry(key, value, expires_at, tick);
+        inner.evict_if_needed(&self.config, Some(&key_copy));
     }
 
     pub async fn get(&self, key: &str) -> Option<String> {
-        let map = self.entries.read().await;
-        match map.get(key) {
-            Some(entry) if !entry.is_expired() => Some(entry.value.clone()),
+        let inner = self.inner.read().await;
+        match inner.entries.get(key) {
+            Some(entry) if !entry.is_expired() => {
+                entry.touch(&self.access_clock);
+                Some(entry.value.clone())
+            }
             _ => None,
         }
     }
 
     pub async fn del(&self, keys: &[String]) -> i64 {
-        let mut map = self.entries.write().await;
+        let mut inner = self.inner.write().await;
         let mut count = 0;
         for key in keys {
-            if let Some(entry) = map.remove(key) {
+            if let Some(entry) = inner.remove_entry(key) {
                 if !entry.is_expired() {
                     count += 1;
                 }
@@ -63,10 +313,10 @@ impl Db {
     }
 
     pub async fn exists(&self, keys: &[String]) -> i64 {
-        let map = self.entries.read().await;
+        let inner = self.inner.read().await;
         let mut count = 0;
         for key in keys {
-            if let Some(entry) = map.get(key) {
+            if let Some(entry) = inner.entries.get(key) {
                 if !entry.is_expired() {
                     count += 1;
                 }
@@ -80,11 +330,22 @@ impl Db {
     }
 
     pub async fn incrby(&self, key: String, delta: i64) -> Result<i64, &'static str> {
-        let mut map = self.entries.write().await;
-        if let Some(entry) = map.get_mut(&key) {
+        let mut inner = self.inner.write().await;
+        let tick = self.next_tick();
+        let key_copy = key.clone();
+        if let Some(entry) = inner.entries.get_mut(&key) {
             if entry.is_expired() {
-                entry.value = delta.to_string();
+                let new_val = delta.to_string();
+                let old_len = entry.value.len();
+                let new_len = new_val.len();
+                entry.value = new_val;
                 entry.expires_at = None;
+                entry.last_accessed.store(tick, Ordering::Relaxed);
+                inner.used_memory = inner
+                    .used_memory
+                    .saturating_sub(old_len)
+                    .saturating_add(new_len);
+                inner.evict_if_needed(&self.config, Some(&key_copy));
                 return Ok(delta);
             }
             let mut num: i64 = entry
@@ -94,16 +355,20 @@ impl Db {
             num = num
                 .checked_add(delta)
                 .ok_or("increment or decrement would overflow")?;
-            entry.value = num.to_string();
+            let new_val = num.to_string();
+            let old_len = entry.value.len();
+            let new_len = new_val.len();
+            entry.value = new_val;
+            entry.last_accessed.store(tick, Ordering::Relaxed);
+            inner.used_memory = inner
+                .used_memory
+                .saturating_sub(old_len)
+                .saturating_add(new_len);
+            inner.evict_if_needed(&self.config, Some(&key_copy));
             Ok(num)
         } else {
-            map.insert(
-                key,
-                Entry {
-                    value: delta.to_string(),
-                    expires_at: None,
-                },
-            );
+            inner.insert_entry(key, delta.to_string(), None, tick);
+            inner.evict_if_needed(&self.config, Some(&key_copy));
             Ok(delta)
         }
     }
@@ -113,14 +378,25 @@ impl Db {
     }
 
     pub async fn decrby(&self, key: String, delta: i64) -> Result<i64, &'static str> {
-        let mut map = self.entries.write().await;
-        if let Some(entry) = map.get_mut(&key) {
+        let mut inner = self.inner.write().await;
+        let tick = self.next_tick();
+        let key_copy = key.clone();
+        if let Some(entry) = inner.entries.get_mut(&key) {
             if entry.is_expired() {
                 let val = 0_i64
                     .checked_sub(delta)
                     .ok_or("increment or decrement would overflow")?;
-                entry.value = val.to_string();
+                let new_val = val.to_string();
+                let old_len = entry.value.len();
+                let new_len = new_val.len();
+                entry.value = new_val;
                 entry.expires_at = None;
+                entry.last_accessed.store(tick, Ordering::Relaxed);
+                inner.used_memory = inner
+                    .used_memory
+                    .saturating_sub(old_len)
+                    .saturating_add(new_len);
+                inner.evict_if_needed(&self.config, Some(&key_copy));
                 return Ok(val);
             }
             let mut num: i64 = entry
@@ -130,28 +406,32 @@ impl Db {
             num = num
                 .checked_sub(delta)
                 .ok_or("increment or decrement would overflow")?;
-            entry.value = num.to_string();
+            let new_val = num.to_string();
+            let old_len = entry.value.len();
+            let new_len = new_val.len();
+            entry.value = new_val;
+            entry.last_accessed.store(tick, Ordering::Relaxed);
+            inner.used_memory = inner
+                .used_memory
+                .saturating_sub(old_len)
+                .saturating_add(new_len);
+            inner.evict_if_needed(&self.config, Some(&key_copy));
             Ok(num)
         } else {
             let val = 0_i64
                 .checked_sub(delta)
                 .ok_or("increment or decrement would overflow")?;
-            map.insert(
-                key,
-                Entry {
-                    value: val.to_string(),
-                    expires_at: None,
-                },
-            );
+            inner.insert_entry(key, val.to_string(), None, tick);
+            inner.evict_if_needed(&self.config, Some(&key_copy));
             Ok(val)
         }
     }
 
     pub async fn expire(&self, key: &str, seconds: u64) -> i64 {
-        let mut map = self.entries.write().await;
-        if let Some(entry) = map.get_mut(key) {
+        let mut inner = self.inner.write().await;
+        if let Some(entry) = inner.entries.get_mut(key) {
             if entry.is_expired() {
-                map.remove(key);
+                inner.remove_entry(key);
                 0
             } else {
                 entry.expires_at = Some(Instant::now() + Duration::from_secs(seconds));
@@ -163,10 +443,10 @@ impl Db {
     }
 
     pub async fn persist(&self, key: &str) -> i64 {
-        let mut map = self.entries.write().await;
-        if let Some(entry) = map.get_mut(key) {
+        let mut inner = self.inner.write().await;
+        if let Some(entry) = inner.entries.get_mut(key) {
             if entry.is_expired() {
-                map.remove(key);
+                inner.remove_entry(key);
                 0
             } else if entry.expires_at.is_some() {
                 entry.expires_at = None;
@@ -180,8 +460,8 @@ impl Db {
     }
 
     pub async fn ttl(&self, key: &str) -> i64 {
-        let map = self.entries.read().await;
-        if let Some(entry) = map.get(key) {
+        let inner = self.inner.read().await;
+        if let Some(entry) = inner.entries.get(key) {
             if entry.is_expired() {
                 -2
             } else if let Some(exp) = entry.expires_at {
@@ -196,8 +476,9 @@ impl Db {
     }
 
     pub async fn keys(&self, pattern: &str) -> Vec<String> {
-        let map = self.entries.read().await;
-        let mut matched: Vec<String> = map
+        let inner = self.inner.read().await;
+        let mut matched: Vec<String> = inner
+            .entries
             .iter()
             .filter(|(k, e)| !e.is_expired() && glob_match(pattern, k))
             .map(|(k, _)| k.clone())
@@ -207,56 +488,56 @@ impl Db {
     }
 
     pub async fn purge_expired(&self) -> usize {
-        let mut map = self.entries.write().await;
-        let before_count = map.len();
-        map.retain(|_, entry| !entry.is_expired());
-        before_count - map.len()
+        let mut inner = self.inner.write().await;
+        inner.purge_expired_inner()
     }
 
     pub async fn dbsize(&self) -> i64 {
-        let map = self.entries.read().await;
-        map.values().filter(|e| !e.is_expired()).count() as i64
+        let inner = self.inner.read().await;
+        inner.entries.values().filter(|e| !e.is_expired()).count() as i64
     }
 
     pub async fn flushdb(&self) {
-        let mut map = self.entries.write().await;
-        map.clear();
+        let mut inner = self.inner.write().await;
+        inner.entries.clear();
+        inner.used_memory = 0;
     }
 
     pub async fn mset(&self, pairs: &[(String, String)]) {
-        let mut map = self.entries.write().await;
+        let mut inner = self.inner.write().await;
         for (k, v) in pairs {
-            map.insert(
-                k.clone(),
-                Entry {
-                    value: v.clone(),
-                    expires_at: None,
-                },
-            );
+            let tick = self.next_tick();
+            inner.insert_entry(k.clone(), v.clone(), None, tick);
+            inner.evict_if_needed(&self.config, Some(k));
         }
     }
 
     pub async fn mget(&self, keys: &[String]) -> Vec<Option<String>> {
-        let map = self.entries.read().await;
+        let inner = self.inner.read().await;
         keys.iter()
-            .map(|key| match map.get(key) {
-                Some(entry) if !entry.is_expired() => Some(entry.value.clone()),
+            .map(|key| match inner.entries.get(key) {
+                Some(entry) if !entry.is_expired() => {
+                    entry.touch(&self.access_clock);
+                    Some(entry.value.clone())
+                }
                 _ => None,
             })
             .collect()
     }
 
+    #[allow(dead_code)]
     pub async fn len(&self) -> usize {
-        self.entries.read().await.len()
+        self.inner.read().await.entries.len()
     }
 
+    #[allow(dead_code)]
     pub async fn stats_snapshot(&self) -> (usize, usize, usize, usize) {
-        let entries = self.entries.read().await;
+        let inner = self.inner.read().await;
         let mut total = 0usize;
         let mut expired = 0usize;
         let mut active = 0usize;
         let mut size = 0usize;
-        for entry in entries.values() {
+        for entry in inner.entries.values() {
             total += 1;
             if entry.is_expired() {
                 expired += 1;
@@ -269,8 +550,8 @@ impl Db {
     }
 
     pub async fn strlen(&self, key: &str) -> i64 {
-        let map = self.entries.read().await;
-        if let Some(entry) = map.get(key) {
+        let inner = self.inner.read().await;
+        if let Some(entry) = inner.entries.get(key) {
             if entry.is_expired() {
                 0
             } else {
@@ -282,31 +563,28 @@ impl Db {
     }
 
     pub async fn append(&self, key: String, val: String) -> i64 {
-        let mut map = self.entries.write().await;
-        if let Some(entry) = map.get_mut(&key) {
+        let mut inner = self.inner.write().await;
+        let tick = self.next_tick();
+        let key_copy = key.clone();
+        if let Some(entry) = inner.entries.get_mut(&key) {
             if entry.is_expired() {
                 let len = val.len() as i64;
-                map.insert(
-                    key,
-                    Entry {
-                        value: val,
-                        expires_at: None,
-                    },
-                );
+                inner.insert_entry(key, val, None, tick);
+                inner.evict_if_needed(&self.config, Some(&key_copy));
                 len
             } else {
+                let added = val.len();
                 entry.value.push_str(&val);
-                entry.value.len() as i64
+                entry.last_accessed.store(tick, Ordering::Relaxed);
+                let len = entry.value.len() as i64;
+                inner.used_memory = inner.used_memory.saturating_add(added);
+                inner.evict_if_needed(&self.config, Some(&key_copy));
+                len
             }
         } else {
             let len = val.len() as i64;
-            map.insert(
-                key,
-                Entry {
-                    value: val,
-                    expires_at: None,
-                },
-            );
+            inner.insert_entry(key, val, None, tick);
+            inner.evict_if_needed(&self.config, Some(&key_copy));
             len
         }
     }
@@ -480,5 +758,136 @@ mod tests {
         assert_eq!(db.strlen("temp_str").await, 0);
         assert_eq!(db.append("temp_str".into(), "xyz".into()).await, 3);
         assert_eq!(db.get("temp_str").await, Some("xyz".into()));
+    }
+
+    #[tokio::test]
+    async fn eviction_volatile_ttl_prioritizes_earliest_expiring_keys() {
+        let db = Db::with_config(DbConfig {
+            max_memory_bytes: None,
+            max_keys: Some(3),
+            eviction_policy: EvictionPolicy::VolatileTtl,
+        });
+
+        db.set("persist".into(), "keep".into()).await;
+        db.set_with_ttl("ttl_long".into(), "v1".into(), Some(300)).await;
+        db.set_with_ttl("ttl_short".into(), "v2".into(), Some(10)).await;
+
+        // Inserting a 4th key triggers eviction of `ttl_short` (earliest TTL).
+        db.set("new_key".into(), "v3".into()).await;
+
+        assert_eq!(db.len().await, 3);
+        assert_eq!(db.get("ttl_short").await, None);
+        assert_eq!(db.get("persist").await.as_deref(), Some("keep"));
+        assert_eq!(db.get("ttl_long").await.as_deref(), Some("v1"));
+        assert_eq!(db.get("new_key").await.as_deref(), Some("v3"));
+
+        // Inserting a 5th key evicts `ttl_long` next (remaining volatile key).
+        db.set("another".into(), "v4".into()).await;
+        assert_eq!(db.get("ttl_long").await, None);
+        assert_eq!(db.len().await, 3);
+    }
+
+    #[tokio::test]
+    async fn eviction_allkeys_lru_evicts_least_recently_accessed() {
+        let db = Db::with_config(DbConfig {
+            max_memory_bytes: None,
+            max_keys: Some(2),
+            eviction_policy: EvictionPolicy::AllKeysLru,
+        });
+
+        db.set("k1".into(), "v1".into()).await;
+        db.set("k2".into(), "v2".into()).await;
+
+        // Touch k1 via read lock so k2 becomes the least recently used.
+        assert_eq!(db.get("k1").await.as_deref(), Some("v1"));
+
+        db.set("k3".into(), "v3".into()).await;
+
+        assert_eq!(db.len().await, 2);
+        assert_eq!(db.get("k2").await, None);
+        assert_eq!(db.get("k1").await.as_deref(), Some("v1"));
+        assert_eq!(db.get("k3").await.as_deref(), Some("v3"));
+    }
+
+    #[tokio::test]
+    async fn eviction_volatile_lru_preserves_persistent_keys() {
+        let db = Db::with_config(DbConfig {
+            max_memory_bytes: None,
+            max_keys: Some(3),
+            eviction_policy: EvictionPolicy::VolatileLru,
+        });
+
+        db.set("persist".into(), "p".into()).await;
+        db.set_with_ttl("v1".into(), "a".into(), Some(100)).await;
+        db.set_with_ttl("v2".into(), "b".into(), Some(100)).await;
+
+        // Touch v1 so v2 is the LRU volatile key.
+        assert_eq!(db.get("v1").await.as_deref(), Some("a"));
+
+        db.set("v3".into(), "c".into()).await;
+        assert_eq!(db.get("v2").await, None);
+        assert_eq!(db.get("persist").await.as_deref(), Some("p"));
+        assert_eq!(db.get("v1").await.as_deref(), Some("a"));
+        assert_eq!(db.get("v3").await.as_deref(), Some("c"));
+    }
+
+    #[tokio::test]
+    async fn eviction_enforces_max_memory_bytes_and_tracks_usage() {
+        let single_entry_size = entry_memory_bytes(2, 100);
+        let db = Db::with_config(DbConfig {
+            max_memory_bytes: Some(single_entry_size * 2),
+            max_keys: None,
+            eviction_policy: EvictionPolicy::AllKeysLru,
+        });
+
+        let payload = "x".repeat(100);
+        db.set("k1".into(), payload.clone()).await;
+        db.set("k2".into(), payload.clone()).await;
+        assert_eq!(db.used_memory().await, single_entry_size * 2);
+
+        // Accessing k1 makes k2 the LRU victim when k3 pushes memory over the cap.
+        let _ = db.get("k1").await;
+        db.set("k3".into(), payload).await;
+
+        assert!(db.used_memory().await <= single_entry_size * 2);
+        assert_eq!(db.get("k2").await, None);
+        assert!(db.get("k1").await.is_some());
+        assert!(db.get("k3").await.is_some());
+
+        db.flushdb().await;
+        assert_eq!(db.used_memory().await, 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_and_evictions_do_not_deadlock() {
+        let db = Db::with_config(DbConfig {
+            max_memory_bytes: None,
+            max_keys: Some(8),
+            eviction_policy: EvictionPolicy::AllKeysLru,
+        });
+
+        let mut handles = Vec::new();
+        for writer_id in 0..4 {
+            let db_w = db.clone();
+            handles.push(tokio::spawn(async move {
+                for i in 0..50 {
+                    db_w.set(format!("k:{}:{}", writer_id, i), format!("v:{}", i))
+                        .await;
+                }
+            }));
+        }
+        for reader_id in 0..4 {
+            let db_r = db.clone();
+            handles.push(tokio::spawn(async move {
+                for i in 0..50 {
+                    let _ = db_r.get(&format!("k:{}:{}", reader_id, i % 10)).await;
+                }
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(db.len().await <= 8);
     }
 }
