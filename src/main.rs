@@ -1,19 +1,17 @@
 mod aof;
 mod db;
+mod engine;
 mod rdb;
 mod resp;
 mod stats;
 
-use aof::Aof;
 use bytes::BytesMut;
-use db::{Db, DbConfig, EvictionPolicy};
-use rdb::RdbSaver;
-use resp::{MAX_BULK_LEN, Value, try_parse_command};
+use db::{DbConfig, EvictionPolicy};
+use engine::StorageEngine;
+use resp::{MAX_FRAME_BYTES, Value, try_parse_command_with_limit};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Duration, interval};
-
-const MAX_CLIENT_BUFFER: usize = MAX_BULK_LEN + 1024 * 1024;
 
 fn db_config_from_env() -> DbConfig {
     let max_memory_bytes = std::env::var("OXIDE_MAX_MEMORY")
@@ -41,36 +39,31 @@ fn db_config_from_env() -> DbConfig {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let rdb_path = "dump.rdb";
-    let aof_path = "appendonly.aof";
-    let db = Db::with_config(db_config_from_env());
+    let rdb_path = std::env::var("OXIDE_RDB_PATH").unwrap_or_else(|_| "dump.rdb".to_string());
+    let aof_path = std::env::var("OXIDE_AOF_PATH").unwrap_or_else(|_| "appendonly.aof".to_string());
+    let addr = std::env::var("OXIDE_ADDR").unwrap_or_else(|_| "127.0.0.1:6379".to_string());
+    let config = db_config_from_env();
 
-    match RdbSaver::load(rdb_path, &db).await {
-        Ok(count) if count > 0 => {
-            println!("[rdb] Loaded {} key(s) from {}", count, rdb_path);
-        }
-        Ok(_) => {}
+    // Fail-closed startup recovery: refuse to serve clients if persisted state is
+    // corrupted, truncated, unreadable, sequence-gapped, or exceeds configured capacity.
+    let (engine, report) = match StorageEngine::open(&rdb_path, &aof_path, config).await {
+        Ok(ok) => ok,
         Err(e) => {
-            eprintln!("[rdb] Error loading {}: {:?}", rdb_path, e);
+            eprintln!("[recovery] FATAL: {}", e);
+            return Err(e.into());
         }
-    }
+    };
 
-    match Aof::load(aof_path, &db).await {
-        Ok(count) if count > 0 => {
-            println!("[aof] Replayed {} mutation(s) from {}", count, aof_path);
-        }
-        Ok(_) => {
-            println!("[aof] No previous state found or file empty");
-        }
-        Err(e) => {
-            eprintln!("[aof] Error loading {}: {:?}", aof_path, e);
-        }
-    }
+    println!(
+        "[recovery] Ready: rdb_entries={} (seq={:?}), aof_replayed={}, aof_skipped={}, final_seq={}",
+        report.rdb_entries_loaded,
+        report.rdb_snapshot_seq,
+        report.aof_records_replayed,
+        report.aof_records_skipped,
+        report.final_seq
+    );
 
-    let aof = Aof::new(aof_path).await?;
-    let rdb = RdbSaver::new(rdb_path);
-
-    let reaper_db = db.clone();
+    let reaper_db = engine.db().clone();
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_millis(500));
         loop {
@@ -82,20 +75,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let addr = "127.0.0.1:6379";
-    let listener = TcpListener::bind(addr).await?;
+    let listener = TcpListener::bind(&addr).await?;
     println!("oxide-kv server listening on {}", addr);
 
     loop {
         let (socket, client_addr) = listener.accept().await?;
         println!("Client connected: {}", client_addr);
 
-        let db_clone = db.clone();
-        let aof_clone = aof.clone();
-        let rdb_clone = rdb.clone();
+        let engine_clone = engine.clone();
 
         tokio::spawn(async move {
-            if let Err(e) = handle_client(socket, db_clone, aof_clone, rdb_clone).await {
+            if let Err(e) = handle_client(socket, engine_clone).await {
                 eprintln!("Connection error: {:?}", e);
             }
         });
@@ -103,62 +93,92 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn handle_client(
-    mut socket: TcpStream,
-    db: Db,
-    aof: Aof,
-    rdb: RdbSaver,
+    socket: TcpStream,
+    engine: StorageEngine,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut buffer = BytesMut::with_capacity(4096);
+    handle_client_with_limit(socket, engine, MAX_FRAME_BYTES).await
+}
+
+/// Send a protocol error frame and half-close cleanly (draining a small bounded
+/// amount of already-queued kernel RX bytes so Linux does not emit a TCP RST
+/// before the client reads the `-ERR` frame).
+async fn send_error_and_close(socket: &mut TcpStream, err: String) {
+    let err_frame = Value::Error(err).serialize();
+    let _ = socket.write_all(&err_frame).await;
+    let _ = socket.flush().await;
+    let mut discard = [0u8; 4096];
+    for _ in 0..4 {
+        match socket.try_read(&mut discard) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => continue,
+        }
+    }
+    let _ = socket.shutdown().await;
+}
+
+async fn handle_client_with_limit(
+    mut socket: TcpStream,
+    engine: StorageEngine,
+    max_frame_bytes: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut buffer = BytesMut::with_capacity(4096.min(max_frame_bytes));
+    let mut chunk = [0u8; 8192];
 
     loop {
         loop {
-            match try_parse_command(&buffer) {
+            match try_parse_command_with_limit(&buffer, max_frame_bytes) {
                 Ok(Some((args, consumed))) => {
                     let _ = buffer.split_to(consumed);
                     if args.is_empty() {
                         continue;
                     }
-                    let response = execute_command(&args, &db, &aof, &rdb).await;
+                    let response = execute_command(&args, &engine).await;
                     socket.write_all(&response.serialize()).await?;
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    let err_frame = Value::Error(err).serialize();
-                    let _ = socket.write_all(&err_frame).await;
-                    // Close the connection on protocol error so desynchronized bytes
-                    // cannot corrupt subsequent frames.
+                    send_error_and_close(&mut socket, err).await;
                     return Ok(());
                 }
             }
         }
 
-        if buffer.len() > MAX_CLIENT_BUFFER {
-            let err_frame =
-                Value::Error("Protocol error: client buffer limit exceeded".to_string())
-                    .serialize();
-            let _ = socket.write_all(&err_frame).await;
+        // Restrict receive operations to the remaining permitted aggregate buffer budget.
+        let remaining = max_frame_bytes.saturating_sub(buffer.len());
+        if remaining == 0 {
+            send_error_and_close(
+                &mut socket,
+                format!(
+                    "Protocol error: request exceeds maximum frame size ({} bytes)",
+                    max_frame_bytes
+                ),
+            )
+            .await;
             return Ok(());
         }
 
-        let bytes_read = socket.read_buf(&mut buffer).await?;
+        let to_read = remaining.min(chunk.len());
+        let bytes_read = socket.read(&mut chunk[..to_read]).await?;
         if bytes_read == 0 {
             break;
         }
+        buffer.extend_from_slice(&chunk[..bytes_read]);
     }
     Ok(())
 }
 
-async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) -> Value {
+async fn execute_command(args: &[String], engine: &StorageEngine) -> Value {
     let cmd = args[0].to_uppercase();
+    let db = engine.db();
     match cmd.as_str() {
-                "ECHO" => {
+        "ECHO" => {
             if args.len() != 2 {
                 Value::Error("wrong number of arguments for 'echo' command".to_string())
             } else {
                 Value::BulkString(args[1].clone())
             }
         }
-"PING" => {
+        "PING" => {
             if args.len() > 1 {
                 Value::BulkString(args[1].clone())
             } else {
@@ -167,17 +187,19 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) ->
         }
         "SET" => {
             if args.len() == 3 {
-                db.set(args[1].clone(), args[2].clone()).await;
-                let _ = aof.append_command(args).await;
-                Value::SimpleString("OK".to_string())
+                match engine.set(args[1].clone(), args[2].clone(), None).await {
+                    Ok(()) => Value::SimpleString("OK".to_string()),
+                    Err(err) => Value::Error(err.to_string()),
+                }
             } else if args.len() == 5 && args[3].eq_ignore_ascii_case("EX") {
                 match args[4].parse::<u64>() {
-                    Ok(sec) => {
-                        db.set_with_ttl(args[1].clone(), args[2].clone(), Some(sec))
-                            .await;
-                        let _ = aof.append_command(args).await;
-                        Value::SimpleString("OK".to_string())
-                    }
+                    Ok(sec) => match engine
+                        .set(args[1].clone(), args[2].clone(), Some(sec))
+                        .await
+                    {
+                        Ok(()) => Value::SimpleString("OK".to_string()),
+                        Err(err) => Value::Error(err.to_string()),
+                    },
                     Err(_) => Value::Error("value is not an integer or out of range".to_string()),
                 }
             } else {
@@ -205,20 +227,20 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) ->
             if args.len() != 3 {
                 Value::Error("wrong number of arguments for 'append' command".to_string())
             } else {
-                let len = db.append(args[1].clone(), args[2].clone()).await;
-                let _ = aof.append_command(args).await;
-                Value::Integer(len)
+                match engine.append(args[1].clone(), args[2].clone()).await {
+                    Ok(len) => Value::Integer(len),
+                    Err(err) => Value::Error(err.to_string()),
+                }
             }
         }
         "DEL" => {
             if args.len() < 2 {
                 Value::Error("wrong number of arguments for 'del' command".to_string())
             } else {
-                let deleted = db.del(&args[1..]).await;
-                if deleted > 0 {
-                    let _ = aof.append_command(args).await;
+                match engine.del(&args[1..]).await {
+                    Ok(deleted) => Value::Integer(deleted),
+                    Err(err) => Value::Error(err.to_string()),
                 }
-                Value::Integer(deleted)
             }
         }
         "EXISTS" => {
@@ -232,11 +254,8 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) ->
             if args.len() != 2 {
                 Value::Error("wrong number of arguments for 'incr' command".to_string())
             } else {
-                match db.incr(args[1].clone()).await {
-                    Ok(val) => {
-                        let _ = aof.append_command(args).await;
-                        Value::Integer(val)
-                    }
+                match engine.incrby(args[1].clone(), 1).await {
+                    Ok(val) => Value::Integer(val),
                     Err(err) => Value::Error(err.to_string()),
                 }
             }
@@ -246,11 +265,8 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) ->
                 Value::Error("wrong number of arguments for 'incrby' command".to_string())
             } else {
                 match args[2].parse::<i64>() {
-                    Ok(delta) => match db.incrby(args[1].clone(), delta).await {
-                        Ok(val) => {
-                            let _ = aof.append_command(args).await;
-                            Value::Integer(val)
-                        }
+                    Ok(delta) => match engine.incrby(args[1].clone(), delta).await {
+                        Ok(val) => Value::Integer(val),
                         Err(err) => Value::Error(err.to_string()),
                     },
                     Err(_) => Value::Error("value is not an integer or out of range".to_string()),
@@ -261,11 +277,8 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) ->
             if args.len() != 2 {
                 Value::Error("wrong number of arguments for 'decr' command".to_string())
             } else {
-                match db.decr(args[1].clone()).await {
-                    Ok(val) => {
-                        let _ = aof.append_command(args).await;
-                        Value::Integer(val)
-                    }
+                match engine.decrby(args[1].clone(), 1).await {
+                    Ok(val) => Value::Integer(val),
                     Err(err) => Value::Error(err.to_string()),
                 }
             }
@@ -275,11 +288,8 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) ->
                 Value::Error("wrong number of arguments for 'decrby' command".to_string())
             } else {
                 match args[2].parse::<i64>() {
-                    Ok(delta) => match db.decrby(args[1].clone(), delta).await {
-                        Ok(val) => {
-                            let _ = aof.append_command(args).await;
-                            Value::Integer(val)
-                        }
+                    Ok(delta) => match engine.decrby(args[1].clone(), delta).await {
+                        Ok(val) => Value::Integer(val),
                         Err(err) => Value::Error(err.to_string()),
                     },
                     Err(_) => Value::Error("value is not an integer or out of range".to_string()),
@@ -291,13 +301,10 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) ->
                 Value::Error("wrong number of arguments for 'expire' command".to_string())
             } else {
                 match args[2].parse::<u64>() {
-                    Ok(sec) => {
-                        let res = db.expire(&args[1], sec).await;
-                        if res == 1 {
-                            let _ = aof.append_command(args).await;
-                        }
-                        Value::Integer(res)
-                    }
+                    Ok(sec) => match engine.expire(&args[1], sec).await {
+                        Ok(res) => Value::Integer(res),
+                        Err(err) => Value::Error(err.to_string()),
+                    },
                     Err(_) => Value::Error("value is not an integer or out of range".to_string()),
                 }
             }
@@ -306,11 +313,10 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) ->
             if args.len() != 2 {
                 Value::Error("wrong number of arguments for 'persist' command".to_string())
             } else {
-                let res = db.persist(&args[1]).await;
-                if res == 1 {
-                    let _ = aof.append_command(args).await;
+                match engine.persist(&args[1]).await {
+                    Ok(res) => Value::Integer(res),
+                    Err(err) => Value::Error(err.to_string()),
                 }
-                Value::Integer(res)
             }
         }
         "TTL" => {
@@ -333,7 +339,7 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) ->
             if args.len() != 1 {
                 Value::Error("wrong number of arguments for 'bgsave' command".to_string())
             } else {
-                match rdb.bgsave(db).await {
+                match engine.bgsave().await {
                     Ok(handle) => {
                         tokio::spawn(async move {
                             match handle.await {
@@ -354,22 +360,24 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) ->
                 }
             }
         }
-        "FLUSHDB" => {
-            db.flushdb().await;
-            let _ = aof.append_command(args).await;
-            Value::SimpleString("OK".to_string())
-        }
+        "FLUSHDB" => match engine.flushdb().await {
+            Ok(()) => Value::SimpleString("OK".to_string()),
+            Err(err) => Value::Error(err.to_string()),
+        },
         "MSET" => {
-            if args.len() < 3 || (args.len() - 1) % 2 != 0 {
+            if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
                 Value::Error("wrong number of arguments for 'mset' command".to_string())
             } else {
                 let pairs: Vec<(String, String)> = args[1..]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| (c[0].clone(), c[1].clone()))
                     .collect();
-                db.mset(&pairs).await;
-                let _ = aof.append_command(args).await;
-                Value::SimpleString("OK".to_string())
+                match engine.mset(&pairs).await {
+                    Ok(()) => Value::SimpleString("OK".to_string()),
+                    Err(err) => Value::Error(err.to_string()),
+                }
             }
         }
         "MGET" => {
@@ -394,66 +402,75 @@ async fn execute_command(args: &[String], db: &Db, aof: &Aof, rdb: &RdbSaver) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resp::MAX_BULK_LEN;
+    use std::path::PathBuf;
 
-    #[tokio::test]
-    async fn bgsave_command_returns_redis_standard_response() {
+    fn unique_test_paths(label: &str) -> (PathBuf, PathBuf) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let aof_path = std::env::temp_dir().join(format!("oxide_kv_cmd_{}.aof", nanos));
-        let rdb_path = std::env::temp_dir().join(format!("oxide_kv_cmd_{}.rdb", nanos));
+        let dir = std::env::temp_dir().join(format!("oxide_kv_main_{}_{}", label, nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.join("dump.rdb"), dir.join("appendonly.aof"))
+    }
 
-        let db = Db::new();
-        db.set("hello".into(), "world".into()).await;
-        let aof = Aof::new(&aof_path).await.unwrap();
-        let rdb = RdbSaver::new(&rdb_path);
+    fn cleanup_test_paths(rdb: &PathBuf, aof: &PathBuf) {
+        let _ = std::fs::remove_file(rdb);
+        let _ = std::fs::remove_file(aof);
+        if let Some(p) = rdb.parent() {
+            let _ = std::fs::remove_dir(p);
+        }
+    }
 
-        let resp = execute_command(&["BGSAVE".to_string()], &db, &aof, &rdb).await;
+    #[tokio::test]
+    async fn bgsave_command_returns_redis_standard_response() {
+        let (rdb_path, aof_path) = unique_test_paths("bgsave_cmd");
+
+        let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
+        engine
+            .set("hello".into(), "world".into(), None)
+            .await
+            .unwrap();
+
+        let resp = execute_command(&["BGSAVE".to_string()], &engine).await;
         assert_eq!(resp.serialize(), b"+Background saving started\r\n");
 
-        // Wait briefly for the detached background save to finish cleanly.
         for _ in 0..50 {
-            if !rdb.is_saving() && rdb_path.exists() {
+            if !engine.rdb().is_saving() && rdb_path.exists() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(rdb_path.exists());
 
-        let _ = std::fs::remove_file(&aof_path);
-        let _ = std::fs::remove_file(&rdb_path);
+        cleanup_test_paths(&rdb_path, &aof_path);
     }
 
     #[tokio::test]
     async fn handle_client_handles_partial_reads_and_oversized_bulk_bailout() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let aof_path = std::env::temp_dir().join(format!("oxide_kv_tcp_{}.aof", nanos));
-        let rdb_path = std::env::temp_dir().join(format!("oxide_kv_tcp_{}.rdb", nanos));
+        let (rdb_path, aof_path) = unique_test_paths("tcp_partial");
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let db = Db::new();
-        let aof = Aof::new(&aof_path).await.unwrap();
-        let rdb = RdbSaver::new(&rdb_path);
+        let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
 
-        // Connection 1: send a RESP command split across multiple partial TCP writes.
         let server_task = tokio::spawn({
-            let db = db.clone();
-            let aof = aof.clone();
-            let rdb = rdb.clone();
+            let engine = engine.clone();
             async move {
                 let (sock, _) = listener.accept().await.unwrap();
-                handle_client(sock, db, aof.clone(), rdb.clone()).await.unwrap();
+                handle_client(sock, engine.clone()).await.unwrap();
                 let (sock2, _) = listener.accept().await.unwrap();
-                handle_client(sock2, Db::new(), aof, rdb).await.unwrap();
+                handle_client(sock2, engine).await.unwrap();
             }
         });
 
+        // Connection 1: fragmented RESP command across multiple TCP chunks.
         {
             let mut client = TcpStream::connect(addr).await.unwrap();
             for chunk in [b"*1\r" as &[u8], b"\n$4\r", b"\nPI", b"NG\r\n"] {
@@ -465,7 +482,7 @@ mod tests {
             assert_eq!(&resp[..n], b"+PONG\r\n");
         }
 
-        // Connection 2: send an oversized bulk length header -> early error & clean close.
+        // Connection 2: oversized bulk length header -> early error & clean close.
         {
             let mut client = TcpStream::connect(addr).await.unwrap();
             let bad = format!("*1\r\n${}\r\n", MAX_BULK_LEN + 100);
@@ -478,7 +495,76 @@ mod tests {
         }
 
         server_task.await.unwrap();
-        let _ = std::fs::remove_file(&aof_path);
-        let _ = std::fs::remove_file(&rdb_path);
+        cleanup_test_paths(&rdb_path, &aof_path);
+    }
+
+    #[tokio::test]
+    async fn r_02_tcp_aggregate_frame_budget_blocks_oversized_and_allows_pipelined() {
+        let (rdb_path, aof_path) = unique_test_paths("tcp_budget");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
+
+        // Use a tight 48-byte aggregate frame budget to test exact TCP boundaries.
+        const BUDGET: usize = 48;
+
+        let server_task = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                // Connection 1: pipelined + fragmented valid frames under budget.
+                let (sock1, _) = listener.accept().await.unwrap();
+                handle_client_with_limit(sock1, engine.clone(), BUDGET)
+                    .await
+                    .unwrap();
+                // Connection 2: complete multi-bulk request exceeding budget -> rejected before execution.
+                let (sock2, _) = listener.accept().await.unwrap();
+                handle_client_with_limit(sock2, engine, BUDGET)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        // Connection 1: two pipelined SET commands totaling > 48 bytes together, each <= 48 bytes.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let cmd1 = b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"; // 29 bytes <= 48
+            let cmd2 = b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\n2\r\n"; // 29 bytes <= 48
+            assert!(cmd1.len() <= BUDGET);
+            assert!(cmd1.len() + cmd2.len() > BUDGET);
+
+            let mut both = Vec::new();
+            both.extend_from_slice(cmd1);
+            both.extend_from_slice(cmd2);
+            client.write_all(&both).await.unwrap();
+
+            let mut out = [0u8; 10];
+            client.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"+OK\r\n+OK\r\n");
+        }
+
+        // Connection 2: single complete SET command exceeding 48-byte budget must NEVER execute.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let oversized_cmd =
+                b"*3\r\n$3\r\nSET\r\n$3\r\nbad\r\n$30\r\n012345678901234567890123456789\r\n";
+            assert!(oversized_cmd.len() > BUDGET);
+            client.write_all(oversized_cmd).await.unwrap();
+
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(resp_str.contains("maximum frame size"));
+        }
+
+        server_task.await.unwrap();
+        // Verify oversized command was NOT executed!
+        assert_eq!(engine.db().get("a").await.as_deref(), Some("1"));
+        assert_eq!(engine.db().get("b").await.as_deref(), Some("2"));
+        assert_eq!(engine.db().get("bad").await, None);
+
+        cleanup_test_paths(&rdb_path, &aof_path);
     }
 }

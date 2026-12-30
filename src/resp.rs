@@ -1,7 +1,11 @@
+use crate::db::MAX_VALUE_LEN;
+
 /// Maximum number of elements allowed in a single RESP array command.
 pub const MAX_ARRAY_LEN: usize = 16_384;
-/// Maximum byte length allowed for a single RESP bulk string (16 MiB).
-pub const MAX_BULK_LEN: usize = 16 * 1024 * 1024;
+/// Maximum byte length allowed for a single RESP bulk string (matches `Db::MAX_VALUE_LEN`).
+pub const MAX_BULK_LEN: usize = MAX_VALUE_LEN;
+/// Maximum aggregate byte size allowed for a single complete RESP request frame.
+pub const MAX_FRAME_BYTES: usize = MAX_BULK_LEN + 64 * 1024;
 /// Maximum byte length allowed for an inline command line (64 KiB).
 pub const MAX_INLINE_LEN: usize = 64 * 1024;
 /// Maximum byte length allowed for a RESP length header line (`*<n>\r\n` or `$<n>\r\n`).
@@ -46,7 +50,7 @@ pub fn parse_command(buffer: &[u8]) -> Result<Vec<String>, String> {
     }
 
     if trimmed.starts_with('*') {
-        match try_parse_resp_array(buffer)? {
+        match try_parse_resp_array_with_limit(buffer, MAX_FRAME_BYTES)? {
             Some((args, _)) => Ok(args),
             None => Err("Incomplete RESP command".to_string()),
         }
@@ -60,22 +64,39 @@ pub fn parse_command(buffer: &[u8]) -> Result<Vec<String>, String> {
     }
 }
 
+#[allow(dead_code)]
 pub fn try_parse_command(buffer: &[u8]) -> Result<Option<(Vec<String>, usize)>, String> {
+    try_parse_command_with_limit(buffer, MAX_FRAME_BYTES)
+}
+
+/// Incrementally parse a single RESP or inline command while strictly enforcing an
+/// aggregate frame-size budget (`max_frame_bytes`) during decoding.
+pub fn try_parse_command_with_limit(
+    buffer: &[u8],
+    max_frame_bytes: usize,
+) -> Result<Option<(Vec<String>, usize)>, String> {
     if buffer.is_empty() {
         return Ok(None);
     }
 
     if buffer[0] == b'*' {
-        try_parse_resp_array(buffer)
+        try_parse_resp_array_with_limit(buffer, max_frame_bytes)
     } else {
+        let inline_limit = MAX_INLINE_LEN.min(max_frame_bytes);
         let Some(nl_pos) = buffer.iter().position(|&b| b == b'\n') else {
-            if buffer.len() > MAX_INLINE_LEN {
-                return Err("Protocol error: too big inline request".to_string());
+            if buffer.len() > inline_limit {
+                return Err(format!(
+                    "Protocol error: inline request exceeds maximum size ({} bytes)",
+                    inline_limit
+                ));
             }
             return Ok(None);
         };
-        if nl_pos > MAX_INLINE_LEN {
-            return Err("Protocol error: too big inline request".to_string());
+        if nl_pos + 1 > max_frame_bytes || nl_pos > MAX_INLINE_LEN {
+            return Err(format!(
+                "Protocol error: inline request exceeds maximum size ({} bytes)",
+                inline_limit
+            ));
         }
         let line = String::from_utf8_lossy(&buffer[..nl_pos]);
         let args = parse_inline_args(line.trim_end_matches('\r'));
@@ -100,9 +121,13 @@ fn parse_resp_len(bytes: &[u8], kind: &str) -> Result<usize, String> {
         .map_err(|_| format!("Protocol error: {} out of range", kind))
 }
 
-fn try_parse_resp_array(buffer: &[u8]) -> Result<Option<(Vec<String>, usize)>, String> {
+fn try_parse_resp_array_with_limit(
+    buffer: &[u8],
+    max_frame_bytes: usize,
+) -> Result<Option<(Vec<String>, usize)>, String> {
+    let hdr_limit = MAX_HEADER_LEN.min(max_frame_bytes);
     let Some(header_end) = find_crlf(buffer, 0) else {
-        if buffer.len() > MAX_HEADER_LEN {
+        if buffer.len() > hdr_limit {
             return Err("Protocol error: too big multibulk count header".to_string());
         }
         return Ok(None);
@@ -120,10 +145,32 @@ fn try_parse_resp_array(buffer: &[u8]) -> Result<Option<(Vec<String>, usize)>, S
     }
 
     let mut pos = header_end + 2;
+    if pos > max_frame_bytes {
+        return Err(format!(
+            "Protocol error: request exceeds maximum frame size ({} bytes)",
+            max_frame_bytes
+        ));
+    }
+
+    // Minimum possible wire size per bulk element is 5 bytes (`$0\r\n\r\n`).
+    let min_remaining_bytes = expected_count.saturating_mul(5);
+    if pos.saturating_add(min_remaining_bytes) > max_frame_bytes {
+        return Err(format!(
+            "Protocol error: request exceeds maximum frame size ({} bytes)",
+            max_frame_bytes
+        ));
+    }
+
     let mut parts = Vec::with_capacity(expected_count.min(1024));
 
-    for _ in 0..expected_count {
+    for idx in 0..expected_count {
         if pos >= buffer.len() {
+            if buffer.len() >= max_frame_bytes {
+                return Err(format!(
+                    "Protocol error: request exceeds maximum frame size ({} bytes)",
+                    max_frame_bytes
+                ));
+            }
             return Ok(None);
         }
         if buffer[pos] != b'$' {
@@ -131,7 +178,7 @@ fn try_parse_resp_array(buffer: &[u8]) -> Result<Option<(Vec<String>, usize)>, S
         }
 
         let Some(len_end) = find_crlf(buffer, pos) else {
-            if buffer.len() - pos > MAX_HEADER_LEN {
+            if buffer.len() - pos > MAX_HEADER_LEN || buffer.len() >= max_frame_bytes {
                 return Err("Protocol error: too big bulk length header".to_string());
             }
             return Ok(None);
@@ -142,10 +189,7 @@ fn try_parse_resp_array(buffer: &[u8]) -> Result<Option<(Vec<String>, usize)>, S
 
         let byte_len = parse_resp_len(&buffer[pos + 1..len_end], "bulk length")?;
         if byte_len > MAX_BULK_LEN {
-            return Err(format!(
-                "Protocol error: invalid bulk length: {}",
-                byte_len
-            ));
+            return Err(format!("Protocol error: invalid bulk length: {}", byte_len));
         }
 
         let data_start = len_end + 2;
@@ -153,6 +197,15 @@ fn try_parse_resp_array(buffer: &[u8]) -> Result<Option<(Vec<String>, usize)>, S
             .checked_add(byte_len)
             .and_then(|n| n.checked_add(2))
             .ok_or_else(|| "Protocol error: bulk length overflow".to_string())?;
+
+        // Enforce aggregate frame-size budget BEFORE buffering the payload or executing.
+        let min_tail = (expected_count - 1 - idx).saturating_mul(5);
+        if frame_end.saturating_add(min_tail) > max_frame_bytes {
+            return Err(format!(
+                "Protocol error: request exceeds maximum frame size ({} bytes)",
+                max_frame_bytes
+            ));
+        }
 
         if buffer.len() < frame_end {
             return Ok(None);
@@ -162,7 +215,8 @@ fn try_parse_resp_array(buffer: &[u8]) -> Result<Option<(Vec<String>, usize)>, S
             return Err("Protocol error: missing CRLF after bulk string".to_string());
         }
 
-        let payload = String::from_utf8_lossy(&buffer[data_start..data_start + byte_len]).to_string();
+        let payload =
+            String::from_utf8_lossy(&buffer[data_start..data_start + byte_len]).to_string();
         parts.push(payload);
         pos = frame_end;
     }
@@ -275,7 +329,8 @@ mod tests {
 
     #[test]
     fn streams_byte_by_byte_without_corrupting_pipelined_frames() {
-        let stream = b"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nva\r\nl\r\n*2\r\n$3\r\nGET\r\n$3\r\nkey\r\nPING\r\n";
+        let stream =
+            b"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nva\r\nl\r\n*2\r\n$3\r\nGET\r\n$3\r\nkey\r\nPING\r\n";
         let mut buf = Vec::new();
         let mut parsed = Vec::new();
 
@@ -304,7 +359,6 @@ mod tests {
         let err = try_parse_command(oversized.as_bytes()).unwrap_err();
         assert!(err.contains("invalid bulk length"));
 
-        // Ensure usize::MAX also bails out without arithmetic overflow.
         let overflow = format!("*1\r\n${}\r\n", usize::MAX);
         assert!(try_parse_command(overflow.as_bytes()).is_err());
     }
@@ -340,5 +394,40 @@ mod tests {
         assert!(try_parse_command(b"*1\r\n$abc\r\n").is_err());
         assert!(try_parse_command(b"*1\r\n+PING\r\n").is_err());
         assert!(try_parse_command(b"*1\r\n$3\r\nfooXX").is_err());
+    }
+
+    #[test]
+    fn r_02_enforces_aggregate_frame_budget_at_exact_boundary() {
+        // Exact complete frame: "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n" is 22 bytes.
+        let frame = b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n";
+        assert_eq!(frame.len(), 22);
+
+        // Exact budget succeeds.
+        let (args, consumed) = try_parse_command_with_limit(frame, 22).unwrap().unwrap();
+        assert_eq!(args, vec!["GET", "key"]);
+        assert_eq!(consumed, 22);
+
+        // 1 byte smaller than the complete frame must fail BEFORE execution.
+        let err = try_parse_command_with_limit(frame, 21).unwrap_err();
+        assert!(err.contains("maximum frame size"));
+
+        // Multi-element frame whose individual bulk strings are small, but aggregate exceeds budget.
+        let multi = b"*3\r\n$4\r\nMSET\r\n$10\r\n0123456789\r\n$10\r\n0123456789\r\n";
+        let err = try_parse_command_with_limit(multi, 35).unwrap_err();
+        assert!(err.contains("maximum frame size"));
+
+        // Pipelined valid frames where each frame <= 22 bytes succeed even when concatenated buffer > 22.
+        let mut pipelined = Vec::new();
+        pipelined.extend_from_slice(frame);
+        pipelined.extend_from_slice(frame);
+        let (a1, c1) = try_parse_command_with_limit(&pipelined, 22)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a1, vec!["GET", "key"]);
+        let (a2, c2) = try_parse_command_with_limit(&pipelined[c1..], 22)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a2, vec!["GET", "key"]);
+        assert_eq!(c1 + c2, pipelined.len());
     }
 }

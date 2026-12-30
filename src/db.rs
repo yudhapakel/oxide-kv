@@ -1,22 +1,52 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
-/// Eviction strategy applied when memory or key capacity limits are exceeded.
+/// Single authoritative maximum byte length for a stored key or value across
+/// RESP parsing, in-memory storage, and RDB snapshot serialization/recovery.
+pub const MAX_VALUE_LEN: usize = 16 * 1024 * 1024;
+
+/// Structured errors returned by storage mutation and capacity admission paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DbError {
+    OutOfMemory(String),
+    ValueTooLarge(String),
+    NotAnInteger(&'static str),
+    Overflow(&'static str),
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DbError::OutOfMemory(msg) | DbError::ValueTooLarge(msg) => write!(f, "{}", msg),
+            DbError::NotAnInteger(msg) | DbError::Overflow(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+/// Eviction strategy applied when logical memory or key capacity limits are exceeded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictionPolicy {
-    /// Prioritize evicting keys with an explicit TTL (nearest expiration first),
-    /// falling back to least recently accessed (LRU) if no volatile keys remain.
+    /// Evict only keys with an explicit TTL (nearest expiration first, LRU tie-breaker).
+    /// Rejects mutations with OOM if no eligible volatile keys can satisfy the budget.
     VolatileTtl,
-    /// Evict least recently accessed keys among those that have an explicit TTL.
+    /// Evict only keys with an explicit TTL, choosing the least recently accessed first.
+    /// Rejects mutations with OOM if no eligible volatile keys can satisfy the budget.
     VolatileLru,
     /// Evict least recently accessed keys across the entire keyspace.
     AllKeysLru,
 }
 
 /// Runtime capacity and eviction configuration for [`Db`].
+///
+/// Note: `max_memory_bytes` enforces **logical dataset memory** (sum of key bytes,
+/// value bytes, and per-entry metadata struct size), which is distinct from total
+/// OS process RSS (allocator fragmentation, HashMap buckets, runtime stacks, TCP buffers).
 #[derive(Clone, Copy, Debug)]
 pub struct DbConfig {
     pub max_memory_bytes: Option<usize>,
@@ -35,24 +65,203 @@ impl Default for DbConfig {
 }
 
 /// Point-in-time representation of an active keyspace entry for RDB snapshotting.
+/// Captures the absolute expiration deadline in Unix epoch milliseconds at the
+/// logical snapshot capture instant so worker scheduling delays never extend TTLs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotEntry {
     pub key: String,
     pub value: String,
-    pub remaining_ttl: Option<Duration>,
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+/// Consistent point-in-time snapshot of the keyspace paired with the authoritative
+/// mutation sequence number reflected by the snapshot.
+#[derive(Clone, Debug)]
+pub struct DbSnapshot {
+    pub snapshot_seq: u64,
+    pub entries: Vec<SnapshotEntry>,
+}
+
+/// Expiration representation pairing a monotonic `Instant` (used for live checks)
+/// with its corresponding wall-clock Unix epoch millisecond deadline (used for
+/// RDB snapshots and absolute AOF expiration persistence).
+#[derive(Clone, Copy, Debug)]
+pub struct Deadline {
+    pub instant: Instant,
+    pub unix_ms: u64,
+}
+
+impl Deadline {
+    pub fn from_ttl_secs(secs: u64) -> Self {
+        let now_instant = Instant::now();
+        let now_ms = current_unix_ms();
+        let dur = Duration::from_secs(secs);
+        let dur_ms = secs.saturating_mul(1000);
+        Self {
+            instant: now_instant + dur,
+            unix_ms: now_ms.saturating_add(dur_ms),
+        }
+    }
+
+    pub fn from_unix_ms(unix_ms: u64) -> Option<Self> {
+        let now_ms = current_unix_ms();
+        if unix_ms <= now_ms {
+            return None;
+        }
+        let remaining = Duration::from_millis(unix_ms - now_ms);
+        Some(Self {
+            instant: Instant::now() + remaining,
+            unix_ms,
+        })
+    }
+}
+
+pub fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Validated, pre-admitted mutation ready to be persisted to AOF and committed to memory.
+#[derive(Clone, Debug)]
+pub enum PreparedMutation {
+    Set {
+        key: String,
+        value: String,
+        deadline: Option<Deadline>,
+        evict: Vec<String>,
+    },
+    Mset {
+        /// Deduplicated final pairs (last-write-wins for duplicate keys in one MSET).
+        pairs: Vec<(String, String)>,
+        evict: Vec<String>,
+    },
+    Del {
+        keys: Vec<String>,
+        deleted_count: i64,
+    },
+    IncrBy {
+        key: String,
+        delta: i64,
+        new_value: String,
+        new_num: i64,
+        deadline: Option<Deadline>,
+        evict: Vec<String>,
+    },
+    DecrBy {
+        key: String,
+        delta: i64,
+        new_value: String,
+        new_num: i64,
+        deadline: Option<Deadline>,
+        evict: Vec<String>,
+    },
+    Append {
+        key: String,
+        suffix: String,
+        new_value: String,
+        new_len: i64,
+        deadline: Option<Deadline>,
+        evict: Vec<String>,
+    },
+    Expire {
+        key: String,
+        deadline: Deadline,
+    },
+    Persist {
+        key: String,
+    },
+    FlushDb,
+}
+
+impl PreparedMutation {
+    /// Returns the list of keys evicted to admit this mutation.
+    pub fn evicted_keys(&self) -> &[String] {
+        match self {
+            PreparedMutation::Set { evict, .. }
+            | PreparedMutation::Mset { evict, .. }
+            | PreparedMutation::IncrBy { evict, .. }
+            | PreparedMutation::DecrBy { evict, .. }
+            | PreparedMutation::Append { evict, .. } => evict,
+            PreparedMutation::Del { .. }
+            | PreparedMutation::Expire { .. }
+            | PreparedMutation::Persist { .. }
+            | PreparedMutation::FlushDb => &[],
+        }
+    }
+
+    /// Converts the prepared mutation into authoritative AOF command tokens
+    /// (with absolute expiration timestamps in Unix epoch ms).
+    pub fn to_aof_command(&self) -> Vec<String> {
+        match self {
+            PreparedMutation::Set {
+                key,
+                value,
+                deadline,
+                ..
+            } => match deadline {
+                Some(d) => vec![
+                    "SET".into(),
+                    key.clone(),
+                    value.clone(),
+                    "PXAT".into(),
+                    d.unix_ms.to_string(),
+                ],
+                None => vec!["SET".into(), key.clone(), value.clone()],
+            },
+            PreparedMutation::Mset { pairs, .. } => {
+                let mut cmd = Vec::with_capacity(1 + pairs.len() * 2);
+                cmd.push("MSET".into());
+                for (k, v) in pairs {
+                    cmd.push(k.clone());
+                    cmd.push(v.clone());
+                }
+                cmd
+            }
+            PreparedMutation::Del { keys, .. } => {
+                let mut cmd = Vec::with_capacity(1 + keys.len());
+                cmd.push("DEL".into());
+                cmd.extend(keys.iter().cloned());
+                cmd
+            }
+            PreparedMutation::IncrBy { key, delta, .. } => {
+                vec!["INCRBY".into(), key.clone(), delta.to_string()]
+            }
+            PreparedMutation::DecrBy { key, delta, .. } => {
+                vec!["DECRBY".into(), key.clone(), delta.to_string()]
+            }
+            PreparedMutation::Append { key, suffix, .. } => {
+                vec!["APPEND".into(), key.clone(), suffix.clone()]
+            }
+            PreparedMutation::Expire { key, deadline } => {
+                vec![
+                    "PEXPIREAT".into(),
+                    key.clone(),
+                    deadline.unix_ms.to_string(),
+                ]
+            }
+            PreparedMutation::Persist { key } => vec!["PERSIST".into(), key.clone()],
+            PreparedMutation::FlushDb => vec!["FLUSHDB".into()],
+        }
+    }
 }
 
 struct Entry {
     value: String,
-    expires_at: Option<Instant>,
-    /// Logical access timestamp updated atomically under a read lock (zero lock upgrades).
+    deadline: Option<Deadline>,
+    /// Logical access timestamp updated monotonically via `fetch_max` under shared read locks.
     last_accessed: AtomicU64,
 }
 
 impl Entry {
     fn is_expired(&self) -> bool {
-        if let Some(exp) = self.expires_at {
-            Instant::now() >= exp
+        self.is_expired_at(Instant::now())
+    }
+
+    fn is_expired_at(&self, now: Instant) -> bool {
+        if let Some(d) = self.deadline {
+            now >= d.instant
         } else {
             false
         }
@@ -60,7 +269,12 @@ impl Entry {
 
     fn touch(&self, clock: &AtomicU64) {
         let tick = clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.last_accessed.store(tick, Ordering::Relaxed);
+        // Monotonic update prevents stale concurrent readers from regressing the timestamp.
+        self.last_accessed.fetch_max(tick, Ordering::Relaxed);
+    }
+
+    fn set_access_tick(&self, tick: u64) {
+        self.last_accessed.fetch_max(tick, Ordering::Relaxed);
     }
 
     fn last_access_tick(&self) -> u64 {
@@ -68,13 +282,46 @@ impl Entry {
     }
 }
 
-fn entry_memory_bytes(key_len: usize, value_len: usize) -> usize {
-    key_len + value_len + std::mem::size_of::<Entry>()
+pub fn entry_memory_bytes(key_len: usize, value_len: usize) -> usize {
+    key_len
+        .saturating_add(value_len)
+        .saturating_add(std::mem::size_of::<Entry>())
+}
+
+fn exceeds_limits(keys: usize, mem: usize, config: &DbConfig) -> bool {
+    if let Some(max_mem) = config.max_memory_bytes
+        && mem > max_mem
+    {
+        return true;
+    }
+    if let Some(max_keys) = config.max_keys
+        && keys > max_keys
+    {
+        return true;
+    }
+    false
+}
+
+fn validate_key_value_sizes(key: &str, value_len: usize) -> Result<(), DbError> {
+    if key.len() > MAX_VALUE_LEN {
+        return Err(DbError::ValueTooLarge(format!(
+            "key exceeds maximum allowed size of {} bytes",
+            MAX_VALUE_LEN
+        )));
+    }
+    if value_len > MAX_VALUE_LEN {
+        return Err(DbError::ValueTooLarge(format!(
+            "value exceeds maximum allowed size of {} bytes",
+            MAX_VALUE_LEN
+        )));
+    }
+    Ok(())
 }
 
 struct DbInner {
     entries: HashMap<String, Entry>,
     used_memory: usize,
+    applied_seq: u64,
 }
 
 impl DbInner {
@@ -82,23 +329,18 @@ impl DbInner {
         Self {
             entries: HashMap::new(),
             used_memory: 0,
+            applied_seq: 0,
         }
     }
 
-    fn insert_entry(
-        &mut self,
-        key: String,
-        value: String,
-        expires_at: Option<Instant>,
-        tick: u64,
-    ) {
+    fn insert_entry(&mut self, key: String, value: String, deadline: Option<Deadline>, tick: u64) {
         let key_len = key.len();
         let new_bytes = entry_memory_bytes(key_len, value.len());
         if let Some(old) = self.entries.insert(
             key,
             Entry {
                 value,
-                expires_at,
+                deadline,
                 last_accessed: AtomicU64::new(tick),
             },
         ) {
@@ -119,10 +361,11 @@ impl DbInner {
     }
 
     fn purge_expired_inner(&mut self) -> usize {
+        let now = Instant::now();
         let before = self.entries.len();
         let mut freed = 0usize;
         self.entries.retain(|k, entry| {
-            if entry.is_expired() {
+            if entry.is_expired_at(now) {
                 freed = freed.saturating_add(entry_memory_bytes(k.len(), entry.value.len()));
                 false
             } else {
@@ -133,80 +376,209 @@ impl DbInner {
         before - self.entries.len()
     }
 
-    fn is_over_limit(&self, config: &DbConfig) -> bool {
-        if let Some(max_mem) = config.max_memory_bytes {
-            if self.used_memory > max_mem {
-                return true;
+    /// Strict pre-commit capacity admission planner.
+    ///
+    /// Computes projected live key count and logical memory for a batch of deduplicated
+    /// `(key, new_value_len)` writes. If limits would be exceeded, selects the exact ordered
+    /// set of eviction victims according to `config.eviction_policy` without mutating state.
+    /// Returns `Err(DbError::OutOfMemory)` if no valid eviction set can satisfy the limits.
+    fn plan_evictions(
+        &self,
+        config: &DbConfig,
+        writes: &[(&str, usize)],
+        now: Instant,
+    ) -> Result<Vec<String>, DbError> {
+        if config.max_memory_bytes.is_none() && config.max_keys.is_none() {
+            return Ok(Vec::new());
+        }
+
+        let protected: HashSet<&str> = writes.iter().map(|(k, _)| *k).collect();
+
+        // Compute current live dataset metrics (excluding already-expired keys).
+        let mut live_keys: usize = 0;
+        let mut live_mem: usize = 0;
+        for (k, e) in &self.entries {
+            if !e.is_expired_at(now) {
+                live_keys += 1;
+                live_mem = live_mem.saturating_add(entry_memory_bytes(k.len(), e.value.len()));
             }
         }
-        if let Some(max_keys) = config.max_keys {
-            if self.entries.len() > max_keys {
-                return true;
-            }
-        }
-        false
-    }
 
-    fn select_victim(&self, policy: EvictionPolicy, protected_key: Option<&str>) -> Option<String> {
-        let is_eligible = |k: &String| protected_key.is_none_or(|p| k.as_str() != p);
-
-        match policy {
-            EvictionPolicy::VolatileTtl => {
-                // Prioritize keys with an explicit TTL (earliest expiration first, tie-break LRU).
-                let volatile_victim = self
-                    .entries
-                    .iter()
-                    .filter(|(k, e)| is_eligible(k) && e.expires_at.is_some())
-                    .min_by_key(|(_, e)| (e.expires_at.unwrap(), e.last_access_tick()))
-                    .map(|(k, _)| k.clone());
-
-                if volatile_victim.is_some() {
-                    return volatile_victim;
-                }
-
-                // Fall back to all-keys LRU if no volatile keys remain.
-                self.entries
-                    .iter()
-                    .filter(|(k, _)| is_eligible(k))
-                    .min_by_key(|(_, e)| e.last_access_tick())
-                    .map(|(k, _)| k.clone())
-            }
-            EvictionPolicy::VolatileLru => self
-                .entries
-                .iter()
-                .filter(|(k, e)| is_eligible(k) && e.expires_at.is_some())
-                .min_by_key(|(_, e)| e.last_access_tick())
-                .map(|(k, _)| k.clone()),
-            EvictionPolicy::AllKeysLru => self
-                .entries
-                .iter()
-                .filter(|(k, _)| is_eligible(k))
-                .min_by_key(|(_, e)| e.last_access_tick())
-                .map(|(k, _)| k.clone()),
-        }
-    }
-
-    fn evict_if_needed(&mut self, config: &DbConfig, protected_key: Option<&str>) -> usize {
-        if !self.is_over_limit(config) {
-            return 0;
-        }
-
-        // First reclaim already-expired keys before evicting live entries.
-        let mut evicted = self.purge_expired_inner();
-
-        while self.is_over_limit(config) {
-            let Some(victim) = self.select_victim(config.eviction_policy, protected_key) else {
-                break;
-            };
-            if self.remove_entry(&victim).is_some() {
-                evicted += 1;
+        // Apply projected deltas for all deduplicated writes in this command.
+        let mut proj_keys = live_keys;
+        let mut proj_mem = live_mem;
+        for &(k, new_val_len) in writes {
+            let new_bytes = entry_memory_bytes(k.len(), new_val_len);
+            if let Some(existing) = self.entries.get(k)
+                && !existing.is_expired_at(now)
+            {
+                let old_bytes = entry_memory_bytes(k.len(), existing.value.len());
+                proj_mem = proj_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
             } else {
-                break;
+                proj_keys += 1;
+                proj_mem = proj_mem.saturating_add(new_bytes);
             }
         }
 
-        evicted
+        if !exceeds_limits(proj_keys, proj_mem, config) {
+            return Ok(Vec::new());
+        }
+
+        // Gather eligible live eviction candidates (never evicting keys from the current command).
+        struct Candidate<'a> {
+            key: &'a str,
+            mem_bytes: usize,
+            deadline_instant: Option<Instant>,
+            last_access: u64,
+        }
+
+        let mut candidates: Vec<Candidate<'_>> = self
+            .entries
+            .iter()
+            .filter(|(k, e)| {
+                !e.is_expired_at(now)
+                    && !protected.contains(k.as_str())
+                    && match config.eviction_policy {
+                        EvictionPolicy::VolatileTtl | EvictionPolicy::VolatileLru => {
+                            e.deadline.is_some()
+                        }
+                        EvictionPolicy::AllKeysLru => true,
+                    }
+            })
+            .map(|(k, e)| Candidate {
+                key: k.as_str(),
+                mem_bytes: entry_memory_bytes(k.len(), e.value.len()),
+                deadline_instant: e.deadline.map(|d| d.instant),
+                last_access: e.last_access_tick(),
+            })
+            .collect();
+
+        match config.eviction_policy {
+            EvictionPolicy::VolatileTtl => {
+                candidates.sort_by(|a, b| {
+                    a.deadline_instant
+                        .cmp(&b.deadline_instant)
+                        .then_with(|| a.last_access.cmp(&b.last_access))
+                        .then_with(|| a.key.cmp(b.key))
+                });
+            }
+            EvictionPolicy::VolatileLru | EvictionPolicy::AllKeysLru => {
+                candidates.sort_by(|a, b| {
+                    a.last_access
+                        .cmp(&b.last_access)
+                        .then_with(|| a.key.cmp(b.key))
+                });
+            }
+        }
+
+        let mut evictions = Vec::new();
+        let mut sim_keys = proj_keys;
+        let mut sim_mem = proj_mem;
+
+        for c in candidates {
+            if !exceeds_limits(sim_keys, sim_mem, config) {
+                break;
+            }
+            sim_keys = sim_keys.saturating_sub(1);
+            sim_mem = sim_mem.saturating_sub(c.mem_bytes);
+            evictions.push(c.key.to_string());
+        }
+
+        if exceeds_limits(sim_keys, sim_mem, config) {
+            return Err(DbError::OutOfMemory(
+                "OOM command not allowed when configured memory or key capacity limit is exceeded"
+                    .to_string(),
+            ));
+        }
+
+        Ok(evictions)
     }
+
+    fn apply_prepared(&mut self, prepared: &PreparedMutation, tick: u64, seq: Option<u64>) {
+        // Reclaim expired keys if we are evicting so live memory accounting stays tight.
+        if !prepared.evicted_keys().is_empty() {
+            self.purge_expired_inner();
+            for victim in prepared.evicted_keys() {
+                self.remove_entry(victim);
+            }
+        }
+
+        match prepared {
+            PreparedMutation::Set {
+                key,
+                value,
+                deadline,
+                ..
+            } => {
+                self.insert_entry(key.clone(), value.clone(), *deadline, tick);
+            }
+            PreparedMutation::Mset { pairs, .. } => {
+                for (k, v) in pairs {
+                    self.insert_entry(k.clone(), v.clone(), None, tick);
+                }
+            }
+            PreparedMutation::Del { keys, .. } => {
+                for k in keys {
+                    self.remove_entry(k);
+                }
+            }
+            PreparedMutation::IncrBy {
+                key,
+                new_value,
+                deadline,
+                ..
+            }
+            | PreparedMutation::DecrBy {
+                key,
+                new_value,
+                deadline,
+                ..
+            }
+            | PreparedMutation::Append {
+                key,
+                new_value,
+                deadline,
+                ..
+            } => {
+                self.insert_entry(key.clone(), new_value.clone(), *deadline, tick);
+            }
+            PreparedMutation::Expire { key, deadline } => {
+                if let Some(entry) = self.entries.get_mut(key) {
+                    entry.deadline = Some(*deadline);
+                    entry.set_access_tick(tick);
+                }
+            }
+            PreparedMutation::Persist { key } => {
+                if let Some(entry) = self.entries.get_mut(key) {
+                    entry.deadline = None;
+                    entry.set_access_tick(tick);
+                }
+            }
+            PreparedMutation::FlushDb => {
+                self.entries.clear();
+                self.used_memory = 0;
+            }
+        }
+
+        if let Some(s) = seq {
+            self.applied_seq = s;
+        }
+    }
+}
+
+/// Deduplicate `MSET` pairs with last-write-wins semantics, preserving deterministic order.
+pub fn deduplicate_mset_pairs(pairs: &[(String, String)]) -> Vec<(String, String)> {
+    let mut last_idx: HashMap<&str, usize> = HashMap::with_capacity(pairs.len());
+    for (idx, (k, _)) in pairs.iter().enumerate() {
+        last_idx.insert(k.as_str(), idx);
+    }
+    let mut deduped = Vec::with_capacity(last_idx.len());
+    for (idx, (k, v)) in pairs.iter().enumerate() {
+        if last_idx.get(k.as_str()) == Some(&idx) {
+            deduped.push((k.clone(), v.clone()));
+        }
+    }
+    deduped
 }
 
 #[derive(Clone)]
@@ -230,6 +602,11 @@ impl Db {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn config(&self) -> DbConfig {
+        self.config
+    }
+
     fn next_tick(&self) -> u64 {
         self.access_clock.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -239,53 +616,441 @@ impl Db {
         self.inner.read().await.used_memory
     }
 
-    /// Capture a point-in-time snapshot of all non-expired keys under a brief read lock.
-    pub async fn snapshot_entries(&self) -> Vec<SnapshotEntry> {
+    pub async fn applied_seq(&self) -> u64 {
+        self.inner.read().await.applied_seq
+    }
+
+    pub async fn set_applied_seq(&self, seq: u64) {
+        self.inner.write().await.applied_seq = seq;
+    }
+
+    /// Check whether the current live dataset (after purging expired entries)
+    /// satisfies the configured `max_keys` and `max_memory_bytes` limits.
+    pub async fn validate_capacity_after_recovery(&self) -> Result<(), DbError> {
+        let mut inner = self.inner.write().await;
+        inner.purge_expired_inner();
+        let keys = inner.entries.len();
+        let mem = inner.used_memory;
+        if exceeds_limits(keys, mem, &self.config) {
+            return Err(DbError::OutOfMemory(format!(
+                "recovered dataset (keys={}, logical_memory_bytes={}) exceeds configured limits (max_keys={:?}, max_memory_bytes={:?})",
+                keys, mem, self.config.max_keys, self.config.max_memory_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Capture a point-in-time snapshot of all non-expired keys along with the exact
+    /// `applied_seq` and absolute Unix millisecond deadlines under a brief shared read lock.
+    pub async fn snapshot(&self) -> DbSnapshot {
         let inner = self.inner.read().await;
         let now = Instant::now();
-        let mut snapshot = Vec::with_capacity(inner.entries.len());
+        let mut entries = Vec::with_capacity(inner.entries.len());
         for (key, entry) in &inner.entries {
-            if let Some(exp) = entry.expires_at {
-                if now >= exp {
+            if let Some(d) = entry.deadline {
+                if now >= d.instant {
                     continue;
                 }
-                snapshot.push(SnapshotEntry {
+                entries.push(SnapshotEntry {
                     key: key.clone(),
                     value: entry.value.clone(),
-                    remaining_ttl: Some(exp.saturating_duration_since(now)),
+                    expires_at_unix_ms: Some(d.unix_ms),
                 });
             } else {
-                snapshot.push(SnapshotEntry {
+                entries.push(SnapshotEntry {
                     key: key.clone(),
                     value: entry.value.clone(),
-                    remaining_ttl: None,
+                    expires_at_unix_ms: None,
                 });
             }
         }
-        snapshot
+        DbSnapshot {
+            snapshot_seq: inner.applied_seq,
+            entries,
+        }
     }
 
-    /// Restore an entry loaded from an RDB snapshot with sub-second TTL precision.
-    pub async fn restore_snapshot_entry(&self, entry: SnapshotEntry) {
+    /// Restore an entry loaded from an RDB snapshot without running policy eviction.
+    /// Already-expired entries are skipped; capacity is validated once recovery completes.
+    pub async fn restore_snapshot_entry(&self, entry: SnapshotEntry) -> Result<(), DbError> {
+        validate_key_value_sizes(&entry.key, entry.value.len())?;
+        let deadline = match entry.expires_at_unix_ms {
+            Some(ms) => match Deadline::from_unix_ms(ms) {
+                Some(d) => Some(d),
+                None => return Ok(()), // Already expired on disk.
+            },
+            None => None,
+        };
         let mut inner = self.inner.write().await;
-        let expires_at = entry.remaining_ttl.map(|d| Instant::now() + d);
         let tick = self.next_tick();
-        let key_ref = entry.key.clone();
-        inner.insert_entry(entry.key, entry.value, expires_at, tick);
-        inner.evict_if_needed(&self.config, Some(&key_ref));
+        inner.insert_entry(entry.key, entry.value, deadline, tick);
+        Ok(())
     }
 
-    pub async fn set(&self, key: String, value: String) {
-        self.set_with_ttl(key, value, None).await;
+    // -------------------------------------------------------------------------
+    // Phase 1: Pure validation & pre-commit capacity admission (under read lock)
+    // -------------------------------------------------------------------------
+
+    pub async fn plan_set(
+        &self,
+        key: String,
+        value: String,
+        ttl_secs: Option<u64>,
+    ) -> Result<PreparedMutation, DbError> {
+        validate_key_value_sizes(&key, value.len())?;
+        let deadline = ttl_secs.map(Deadline::from_ttl_secs);
+        let now = Instant::now();
+        let inner = self.inner.read().await;
+        let evict = inner.plan_evictions(&self.config, &[(&key, value.len())], now)?;
+        Ok(PreparedMutation::Set {
+            key,
+            value,
+            deadline,
+            evict,
+        })
     }
 
-    pub async fn set_with_ttl(&self, key: String, value: String, ttl_secs: Option<u64>) {
+    pub async fn plan_mset(&self, pairs: &[(String, String)]) -> Result<PreparedMutation, DbError> {
+        let deduped = deduplicate_mset_pairs(pairs);
+        for (k, v) in &deduped {
+            validate_key_value_sizes(k, v.len())?;
+        }
+        let writes: Vec<(&str, usize)> =
+            deduped.iter().map(|(k, v)| (k.as_str(), v.len())).collect();
+        let now = Instant::now();
+        let inner = self.inner.read().await;
+        let evict = inner.plan_evictions(&self.config, &writes, now)?;
+        Ok(PreparedMutation::Mset {
+            pairs: deduped,
+            evict,
+        })
+    }
+
+    pub async fn plan_del(&self, keys: &[String]) -> Option<PreparedMutation> {
+        let now = Instant::now();
+        let inner = self.inner.read().await;
+        let mut seen = HashSet::with_capacity(keys.len());
+        let mut deleted_count = 0i64;
+        for key in keys {
+            if !seen.insert(key.as_str()) {
+                continue;
+            }
+            if let Some(entry) = inner.entries.get(key)
+                && !entry.is_expired_at(now)
+            {
+                deleted_count += 1;
+            }
+        }
+        if deleted_count == 0 {
+            None
+        } else {
+            Some(PreparedMutation::Del {
+                keys: keys.to_vec(),
+                deleted_count,
+            })
+        }
+    }
+
+    pub async fn plan_incrby(&self, key: String, delta: i64) -> Result<PreparedMutation, DbError> {
+        validate_key_value_sizes(&key, 0)?;
+        let now = Instant::now();
+        let inner = self.inner.read().await;
+        let (new_num, deadline) = match inner.entries.get(&key) {
+            Some(entry) if !entry.is_expired_at(now) => {
+                let num: i64 = entry.value.parse().map_err(|_| {
+                    DbError::NotAnInteger("value is not an integer or out of range")
+                })?;
+                let next = num
+                    .checked_add(delta)
+                    .ok_or(DbError::Overflow("increment or decrement would overflow"))?;
+                (next, entry.deadline)
+            }
+            _ => (delta, None),
+        };
+        let new_value = new_num.to_string();
+        validate_key_value_sizes(&key, new_value.len())?;
+        let evict = inner.plan_evictions(&self.config, &[(&key, new_value.len())], now)?;
+        Ok(PreparedMutation::IncrBy {
+            key,
+            delta,
+            new_value,
+            new_num,
+            deadline,
+            evict,
+        })
+    }
+
+    pub async fn plan_decrby(&self, key: String, delta: i64) -> Result<PreparedMutation, DbError> {
+        validate_key_value_sizes(&key, 0)?;
+        let now = Instant::now();
+        let inner = self.inner.read().await;
+        let (new_num, deadline) = match inner.entries.get(&key) {
+            Some(entry) if !entry.is_expired_at(now) => {
+                let num: i64 = entry.value.parse().map_err(|_| {
+                    DbError::NotAnInteger("value is not an integer or out of range")
+                })?;
+                let next = num
+                    .checked_sub(delta)
+                    .ok_or(DbError::Overflow("increment or decrement would overflow"))?;
+                (next, entry.deadline)
+            }
+            _ => {
+                let next = 0_i64
+                    .checked_sub(delta)
+                    .ok_or(DbError::Overflow("increment or decrement would overflow"))?;
+                (next, None)
+            }
+        };
+        let new_value = new_num.to_string();
+        validate_key_value_sizes(&key, new_value.len())?;
+        let evict = inner.plan_evictions(&self.config, &[(&key, new_value.len())], now)?;
+        Ok(PreparedMutation::DecrBy {
+            key,
+            delta,
+            new_value,
+            new_num,
+            deadline,
+            evict,
+        })
+    }
+
+    pub async fn plan_append(
+        &self,
+        key: String,
+        suffix: String,
+    ) -> Result<PreparedMutation, DbError> {
+        let now = Instant::now();
+        let inner = self.inner.read().await;
+        let (base, deadline) = match inner.entries.get(&key) {
+            Some(entry) if !entry.is_expired_at(now) => (entry.value.as_str(), entry.deadline),
+            _ => ("", None),
+        };
+        let projected_len = base.len().checked_add(suffix.len()).ok_or_else(|| {
+            DbError::ValueTooLarge(format!(
+                "value exceeds maximum allowed size of {} bytes",
+                MAX_VALUE_LEN
+            ))
+        })?;
+        validate_key_value_sizes(&key, projected_len)?;
+        let evict = inner.plan_evictions(&self.config, &[(&key, projected_len)], now)?;
+        let mut new_value = String::with_capacity(projected_len);
+        new_value.push_str(base);
+        new_value.push_str(&suffix);
+        Ok(PreparedMutation::Append {
+            key,
+            suffix,
+            new_len: projected_len as i64,
+            new_value,
+            deadline,
+            evict,
+        })
+    }
+
+    pub async fn plan_expire(&self, key: &str, seconds: u64) -> Option<PreparedMutation> {
+        let now = Instant::now();
+        let inner = self.inner.read().await;
+        match inner.entries.get(key) {
+            Some(entry) if !entry.is_expired_at(now) => Some(PreparedMutation::Expire {
+                key: key.to_string(),
+                deadline: Deadline::from_ttl_secs(seconds),
+            }),
+            _ => None,
+        }
+    }
+
+    pub async fn plan_persist(&self, key: &str) -> Option<PreparedMutation> {
+        let now = Instant::now();
+        let inner = self.inner.read().await;
+        match inner.entries.get(key) {
+            Some(entry) if !entry.is_expired_at(now) && entry.deadline.is_some() => {
+                Some(PreparedMutation::Persist {
+                    key: key.to_string(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn plan_flushdb(&self) -> PreparedMutation {
+        PreparedMutation::FlushDb
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Commit pre-validated mutation under write lock
+    // -------------------------------------------------------------------------
+
+    pub async fn commit_prepared(&self, prepared: &PreparedMutation, seq: Option<u64>) {
         let mut inner = self.inner.write().await;
-        let expires_at = ttl_secs.map(|sec| Instant::now() + Duration::from_secs(sec));
         let tick = self.next_tick();
-        let key_copy = key.clone();
-        inner.insert_entry(key, value, expires_at, tick);
-        inner.evict_if_needed(&self.config, Some(&key_copy));
+        inner.apply_prepared(prepared, tick, seq);
+    }
+
+    // -------------------------------------------------------------------------
+    // Recovery replay: deterministic application without policy-driven eviction
+    // -------------------------------------------------------------------------
+
+    pub async fn apply_recovered_record(
+        &self,
+        seq: u64,
+        evicted_keys: &[String],
+        cmd_args: &[String],
+    ) -> Result<(), String> {
+        if cmd_args.is_empty() {
+            return Err(format!("empty command in AOF record seq={}", seq));
+        }
+
+        let mut inner = self.inner.write().await;
+        let tick = self.next_tick();
+        let now = Instant::now();
+
+        for victim in evicted_keys {
+            inner.remove_entry(victim);
+        }
+
+        let cmd = cmd_args[0].to_uppercase();
+        match cmd.as_str() {
+            "SET" if cmd_args.len() == 3 => {
+                validate_key_value_sizes(&cmd_args[1], cmd_args[2].len())
+                    .map_err(|e| e.to_string())?;
+                inner.insert_entry(cmd_args[1].clone(), cmd_args[2].clone(), None, tick);
+            }
+            "SET" if cmd_args.len() == 5 && cmd_args[3].eq_ignore_ascii_case("PXAT") => {
+                validate_key_value_sizes(&cmd_args[1], cmd_args[2].len())
+                    .map_err(|e| e.to_string())?;
+                let exp_ms: u64 = cmd_args[4]
+                    .parse()
+                    .map_err(|_| format!("invalid PXAT timestamp in AOF seq={}", seq))?;
+                if let Some(deadline) = Deadline::from_unix_ms(exp_ms) {
+                    inner.insert_entry(
+                        cmd_args[1].clone(),
+                        cmd_args[2].clone(),
+                        Some(deadline),
+                        tick,
+                    );
+                } else {
+                    // Key deadline already elapsed before recovery; remove any stale prior value.
+                    inner.remove_entry(&cmd_args[1]);
+                }
+            }
+            "MSET" if cmd_args.len() >= 3 && (cmd_args.len() - 1).is_multiple_of(2) => {
+                for pair in cmd_args[1..].as_chunks::<2>().0 {
+                    validate_key_value_sizes(&pair[0], pair[1].len()).map_err(|e| e.to_string())?;
+                    inner.insert_entry(pair[0].clone(), pair[1].clone(), None, tick);
+                }
+            }
+            "DEL" if cmd_args.len() >= 2 => {
+                for k in &cmd_args[1..] {
+                    inner.remove_entry(k);
+                }
+            }
+            "INCR" if cmd_args.len() == 2 => {
+                apply_recovered_delta(&mut inner, &cmd_args[1], 1, true, tick, now, seq)?;
+            }
+            "DECR" if cmd_args.len() == 2 => {
+                apply_recovered_delta(&mut inner, &cmd_args[1], 1, false, tick, now, seq)?;
+            }
+            "INCRBY" if cmd_args.len() == 3 => {
+                let delta: i64 = cmd_args[2]
+                    .parse()
+                    .map_err(|_| format!("invalid INCRBY delta in AOF seq={}", seq))?;
+                apply_recovered_delta(&mut inner, &cmd_args[1], delta, true, tick, now, seq)?;
+            }
+            "DECRBY" if cmd_args.len() == 3 => {
+                let delta: i64 = cmd_args[2]
+                    .parse()
+                    .map_err(|_| format!("invalid DECRBY delta in AOF seq={}", seq))?;
+                apply_recovered_delta(&mut inner, &cmd_args[1], delta, false, tick, now, seq)?;
+            }
+            "APPEND" if cmd_args.len() == 3 => {
+                let key = &cmd_args[1];
+                let suffix = &cmd_args[2];
+                let (base, deadline) = match inner.entries.get(key) {
+                    Some(entry) if !entry.is_expired_at(now) => {
+                        (entry.value.as_str(), entry.deadline)
+                    }
+                    _ => ("", None),
+                };
+                let projected = base
+                    .len()
+                    .checked_add(suffix.len())
+                    .ok_or_else(|| format!("APPEND overflow in AOF seq={}", seq))?;
+                validate_key_value_sizes(key, projected).map_err(|e| e.to_string())?;
+                let mut combined = String::with_capacity(projected);
+                combined.push_str(base);
+                combined.push_str(suffix);
+                inner.insert_entry(key.clone(), combined, deadline, tick);
+            }
+            "PEXPIREAT" if cmd_args.len() == 3 => {
+                let exp_ms: u64 = cmd_args[2]
+                    .parse()
+                    .map_err(|_| format!("invalid PEXPIREAT timestamp in AOF seq={}", seq))?;
+                if let Some(deadline) = Deadline::from_unix_ms(exp_ms) {
+                    if let Some(entry) = inner.entries.get_mut(&cmd_args[1])
+                        && !entry.is_expired_at(now)
+                    {
+                        entry.deadline = Some(deadline);
+                        entry.set_access_tick(tick);
+                    }
+                } else {
+                    inner.remove_entry(&cmd_args[1]);
+                }
+            }
+            "PERSIST" if cmd_args.len() == 2 => {
+                if let Some(entry) = inner.entries.get_mut(&cmd_args[1]) {
+                    if entry.is_expired_at(now) {
+                        inner.remove_entry(&cmd_args[1]);
+                    } else {
+                        entry.deadline = None;
+                        entry.set_access_tick(tick);
+                    }
+                }
+            }
+            "FLUSHDB" if cmd_args.len() == 1 => {
+                inner.entries.clear();
+                inner.used_memory = 0;
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported or malformed command '{}' in AOF seq={}",
+                    cmd, seq
+                ));
+            }
+        }
+
+        inner.applied_seq = seq;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Direct in-memory convenience methods (also enforce strict admission)
+    // -------------------------------------------------------------------------
+
+    #[allow(dead_code)]
+    pub async fn set(&self, key: String, value: String) -> Result<(), DbError> {
+        self.set_with_ttl(key, value, None).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn set_with_ttl(
+        &self,
+        key: String,
+        value: String,
+        ttl_secs: Option<u64>,
+    ) -> Result<(), DbError> {
+        validate_key_value_sizes(&key, value.len())?;
+        let deadline = ttl_secs.map(Deadline::from_ttl_secs);
+        let mut inner = self.inner.write().await;
+        let now = Instant::now();
+        let evict = inner.plan_evictions(&self.config, &[(&key, value.len())], now)?;
+        let prepared = PreparedMutation::Set {
+            key,
+            value,
+            deadline,
+            evict,
+        };
+        let tick = self.next_tick();
+        inner.apply_prepared(&prepared, tick, None);
+        Ok(())
     }
 
     pub async fn get(&self, key: &str) -> Option<String> {
@@ -299,14 +1064,15 @@ impl Db {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn del(&self, keys: &[String]) -> i64 {
         let mut inner = self.inner.write().await;
         let mut count = 0;
         for key in keys {
-            if let Some(entry) = inner.remove_entry(key) {
-                if !entry.is_expired() {
-                    count += 1;
-                }
+            if let Some(entry) = inner.remove_entry(key)
+                && !entry.is_expired()
+            {
+                count += 1;
             }
         }
         count
@@ -316,117 +1082,97 @@ impl Db {
         let inner = self.inner.read().await;
         let mut count = 0;
         for key in keys {
-            if let Some(entry) = inner.entries.get(key) {
-                if !entry.is_expired() {
-                    count += 1;
-                }
+            if let Some(entry) = inner.entries.get(key)
+                && !entry.is_expired()
+            {
+                count += 1;
             }
         }
         count
     }
 
-    pub async fn incr(&self, key: String) -> Result<i64, &'static str> {
+    #[allow(dead_code)]
+    pub async fn incr(&self, key: String) -> Result<i64, DbError> {
         self.incrby(key, 1).await
     }
 
-    pub async fn incrby(&self, key: String, delta: i64) -> Result<i64, &'static str> {
+    #[allow(dead_code)]
+    pub async fn incrby(&self, key: String, delta: i64) -> Result<i64, DbError> {
+        validate_key_value_sizes(&key, 0)?;
         let mut inner = self.inner.write().await;
-        let tick = self.next_tick();
-        let key_copy = key.clone();
-        if let Some(entry) = inner.entries.get_mut(&key) {
-            if entry.is_expired() {
-                let new_val = delta.to_string();
-                let old_len = entry.value.len();
-                let new_len = new_val.len();
-                entry.value = new_val;
-                entry.expires_at = None;
-                entry.last_accessed.store(tick, Ordering::Relaxed);
-                inner.used_memory = inner
-                    .used_memory
-                    .saturating_sub(old_len)
-                    .saturating_add(new_len);
-                inner.evict_if_needed(&self.config, Some(&key_copy));
-                return Ok(delta);
+        let now = Instant::now();
+        let (new_num, deadline) = match inner.entries.get(&key) {
+            Some(entry) if !entry.is_expired_at(now) => {
+                let num: i64 = entry.value.parse().map_err(|_| {
+                    DbError::NotAnInteger("value is not an integer or out of range")
+                })?;
+                let next = num
+                    .checked_add(delta)
+                    .ok_or(DbError::Overflow("increment or decrement would overflow"))?;
+                (next, entry.deadline)
             }
-            let mut num: i64 = entry
-                .value
-                .parse()
-                .map_err(|_| "value is not an integer or out of range")?;
-            num = num
-                .checked_add(delta)
-                .ok_or("increment or decrement would overflow")?;
-            let new_val = num.to_string();
-            let old_len = entry.value.len();
-            let new_len = new_val.len();
-            entry.value = new_val;
-            entry.last_accessed.store(tick, Ordering::Relaxed);
-            inner.used_memory = inner
-                .used_memory
-                .saturating_sub(old_len)
-                .saturating_add(new_len);
-            inner.evict_if_needed(&self.config, Some(&key_copy));
-            Ok(num)
-        } else {
-            inner.insert_entry(key, delta.to_string(), None, tick);
-            inner.evict_if_needed(&self.config, Some(&key_copy));
-            Ok(delta)
-        }
+            _ => (delta, None),
+        };
+        let new_value = new_num.to_string();
+        validate_key_value_sizes(&key, new_value.len())?;
+        let evict = inner.plan_evictions(&self.config, &[(&key, new_value.len())], now)?;
+        let prepared = PreparedMutation::IncrBy {
+            key,
+            delta,
+            new_value,
+            new_num,
+            deadline,
+            evict,
+        };
+        let tick = self.next_tick();
+        inner.apply_prepared(&prepared, tick, None);
+        Ok(new_num)
     }
 
-    pub async fn decr(&self, key: String) -> Result<i64, &'static str> {
+    #[allow(dead_code)]
+    pub async fn decr(&self, key: String) -> Result<i64, DbError> {
         self.decrby(key, 1).await
     }
 
-    pub async fn decrby(&self, key: String, delta: i64) -> Result<i64, &'static str> {
+    #[allow(dead_code)]
+    pub async fn decrby(&self, key: String, delta: i64) -> Result<i64, DbError> {
+        validate_key_value_sizes(&key, 0)?;
         let mut inner = self.inner.write().await;
-        let tick = self.next_tick();
-        let key_copy = key.clone();
-        if let Some(entry) = inner.entries.get_mut(&key) {
-            if entry.is_expired() {
-                let val = 0_i64
+        let now = Instant::now();
+        let (new_num, deadline) = match inner.entries.get(&key) {
+            Some(entry) if !entry.is_expired_at(now) => {
+                let num: i64 = entry.value.parse().map_err(|_| {
+                    DbError::NotAnInteger("value is not an integer or out of range")
+                })?;
+                let next = num
                     .checked_sub(delta)
-                    .ok_or("increment or decrement would overflow")?;
-                let new_val = val.to_string();
-                let old_len = entry.value.len();
-                let new_len = new_val.len();
-                entry.value = new_val;
-                entry.expires_at = None;
-                entry.last_accessed.store(tick, Ordering::Relaxed);
-                inner.used_memory = inner
-                    .used_memory
-                    .saturating_sub(old_len)
-                    .saturating_add(new_len);
-                inner.evict_if_needed(&self.config, Some(&key_copy));
-                return Ok(val);
+                    .ok_or(DbError::Overflow("increment or decrement would overflow"))?;
+                (next, entry.deadline)
             }
-            let mut num: i64 = entry
-                .value
-                .parse()
-                .map_err(|_| "value is not an integer or out of range")?;
-            num = num
-                .checked_sub(delta)
-                .ok_or("increment or decrement would overflow")?;
-            let new_val = num.to_string();
-            let old_len = entry.value.len();
-            let new_len = new_val.len();
-            entry.value = new_val;
-            entry.last_accessed.store(tick, Ordering::Relaxed);
-            inner.used_memory = inner
-                .used_memory
-                .saturating_sub(old_len)
-                .saturating_add(new_len);
-            inner.evict_if_needed(&self.config, Some(&key_copy));
-            Ok(num)
-        } else {
-            let val = 0_i64
-                .checked_sub(delta)
-                .ok_or("increment or decrement would overflow")?;
-            inner.insert_entry(key, val.to_string(), None, tick);
-            inner.evict_if_needed(&self.config, Some(&key_copy));
-            Ok(val)
-        }
+            _ => {
+                let next = 0_i64
+                    .checked_sub(delta)
+                    .ok_or(DbError::Overflow("increment or decrement would overflow"))?;
+                (next, None)
+            }
+        };
+        let new_value = new_num.to_string();
+        validate_key_value_sizes(&key, new_value.len())?;
+        let evict = inner.plan_evictions(&self.config, &[(&key, new_value.len())], now)?;
+        let prepared = PreparedMutation::DecrBy {
+            key,
+            delta,
+            new_value,
+            new_num,
+            deadline,
+            evict,
+        };
+        let tick = self.next_tick();
+        inner.apply_prepared(&prepared, tick, None);
+        Ok(new_num)
     }
 
+    #[allow(dead_code)]
     pub async fn expire(&self, key: &str, seconds: u64) -> i64 {
         let mut inner = self.inner.write().await;
         if let Some(entry) = inner.entries.get_mut(key) {
@@ -434,7 +1180,7 @@ impl Db {
                 inner.remove_entry(key);
                 0
             } else {
-                entry.expires_at = Some(Instant::now() + Duration::from_secs(seconds));
+                entry.deadline = Some(Deadline::from_ttl_secs(seconds));
                 1
             }
         } else {
@@ -442,14 +1188,15 @@ impl Db {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn persist(&self, key: &str) -> i64 {
         let mut inner = self.inner.write().await;
         if let Some(entry) = inner.entries.get_mut(key) {
             if entry.is_expired() {
                 inner.remove_entry(key);
                 0
-            } else if entry.expires_at.is_some() {
-                entry.expires_at = None;
+            } else if entry.deadline.is_some() {
+                entry.deadline = None;
                 1
             } else {
                 0
@@ -464,8 +1211,8 @@ impl Db {
         if let Some(entry) = inner.entries.get(key) {
             if entry.is_expired() {
                 -2
-            } else if let Some(exp) = entry.expires_at {
-                let remaining = exp.saturating_duration_since(Instant::now());
+            } else if let Some(d) = entry.deadline {
+                let remaining = d.instant.saturating_duration_since(Instant::now());
                 remaining.as_secs() as i64
             } else {
                 -1
@@ -497,19 +1244,31 @@ impl Db {
         inner.entries.values().filter(|e| !e.is_expired()).count() as i64
     }
 
+    #[allow(dead_code)]
     pub async fn flushdb(&self) {
         let mut inner = self.inner.write().await;
         inner.entries.clear();
         inner.used_memory = 0;
     }
 
-    pub async fn mset(&self, pairs: &[(String, String)]) {
-        let mut inner = self.inner.write().await;
-        for (k, v) in pairs {
-            let tick = self.next_tick();
-            inner.insert_entry(k.clone(), v.clone(), None, tick);
-            inner.evict_if_needed(&self.config, Some(k));
+    #[allow(dead_code)]
+    pub async fn mset(&self, pairs: &[(String, String)]) -> Result<(), DbError> {
+        let deduped = deduplicate_mset_pairs(pairs);
+        for (k, v) in &deduped {
+            validate_key_value_sizes(k, v.len())?;
         }
+        let writes: Vec<(&str, usize)> =
+            deduped.iter().map(|(k, v)| (k.as_str(), v.len())).collect();
+        let mut inner = self.inner.write().await;
+        let now = Instant::now();
+        let evict = inner.plan_evictions(&self.config, &writes, now)?;
+        let prepared = PreparedMutation::Mset {
+            pairs: deduped,
+            evict,
+        };
+        let tick = self.next_tick();
+        inner.apply_prepared(&prepared, tick, None);
+        Ok(())
     }
 
     pub async fn mget(&self, keys: &[String]) -> Vec<Option<String>> {
@@ -562,32 +1321,77 @@ impl Db {
         }
     }
 
-    pub async fn append(&self, key: String, val: String) -> i64 {
+    #[allow(dead_code)]
+    pub async fn append(&self, key: String, val: String) -> Result<i64, DbError> {
         let mut inner = self.inner.write().await;
+        let now = Instant::now();
+        let (base, deadline) = match inner.entries.get(&key) {
+            Some(entry) if !entry.is_expired_at(now) => (entry.value.as_str(), entry.deadline),
+            _ => ("", None),
+        };
+        let projected_len = base.len().checked_add(val.len()).ok_or_else(|| {
+            DbError::ValueTooLarge(format!(
+                "value exceeds maximum allowed size of {} bytes",
+                MAX_VALUE_LEN
+            ))
+        })?;
+        validate_key_value_sizes(&key, projected_len)?;
+        let evict = inner.plan_evictions(&self.config, &[(&key, projected_len)], now)?;
+        let mut new_value = String::with_capacity(projected_len);
+        new_value.push_str(base);
+        new_value.push_str(&val);
+        let prepared = PreparedMutation::Append {
+            key,
+            suffix: val,
+            new_len: projected_len as i64,
+            new_value,
+            deadline,
+            evict,
+        };
         let tick = self.next_tick();
-        let key_copy = key.clone();
-        if let Some(entry) = inner.entries.get_mut(&key) {
-            if entry.is_expired() {
-                let len = val.len() as i64;
-                inner.insert_entry(key, val, None, tick);
-                inner.evict_if_needed(&self.config, Some(&key_copy));
-                len
-            } else {
-                let added = val.len();
-                entry.value.push_str(&val);
-                entry.last_accessed.store(tick, Ordering::Relaxed);
-                let len = entry.value.len() as i64;
-                inner.used_memory = inner.used_memory.saturating_add(added);
-                inner.evict_if_needed(&self.config, Some(&key_copy));
-                len
-            }
-        } else {
-            let len = val.len() as i64;
-            inner.insert_entry(key, val, None, tick);
-            inner.evict_if_needed(&self.config, Some(&key_copy));
-            len
-        }
+        inner.apply_prepared(&prepared, tick, None);
+        Ok(projected_len as i64)
     }
+}
+
+fn apply_recovered_delta(
+    inner: &mut DbInner,
+    key: &str,
+    delta: i64,
+    is_add: bool,
+    tick: u64,
+    now: Instant,
+    seq: u64,
+) -> Result<(), String> {
+    let (new_num, deadline) = match inner.entries.get(key) {
+        Some(entry) if !entry.is_expired_at(now) => {
+            let num: i64 = entry
+                .value
+                .parse()
+                .map_err(|_| format!("non-integer value in AOF seq={}", seq))?;
+            let next = if is_add {
+                num.checked_add(delta)
+            } else {
+                num.checked_sub(delta)
+            }
+            .ok_or_else(|| format!("integer overflow in AOF seq={}", seq))?;
+            (next, entry.deadline)
+        }
+        _ => {
+            let next = if is_add {
+                delta
+            } else {
+                0_i64
+                    .checked_sub(delta)
+                    .ok_or_else(|| format!("integer overflow in AOF seq={}", seq))?
+            };
+            (next, None)
+        }
+    };
+    let val = new_num.to_string();
+    validate_key_value_sizes(key, val.len()).map_err(|e| e.to_string())?;
+    inner.insert_entry(key.to_string(), val, deadline, tick);
+    Ok(())
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -628,7 +1432,7 @@ mod tests {
     #[tokio::test]
     async fn set_get_del_and_exists_work() {
         let db = Db::new();
-        db.set("user:1".into(), "yudha".into()).await;
+        db.set("user:1".into(), "yudha".into()).await.unwrap();
         assert_eq!(db.get("user:1").await.as_deref(), Some("yudha"));
         assert_eq!(db.exists(&["user:1".into(), "missing".into()]).await, 1);
         assert_eq!(db.del(&["user:1".into()]).await, 1);
@@ -663,30 +1467,33 @@ mod tests {
         // New key
         assert_eq!(
             db.decrby("k".into(), i64::MIN).await,
-            Err("increment or decrement would overflow")
+            Err(DbError::Overflow("increment or decrement would overflow"))
         );
         assert_eq!(db.get("k").await, None);
         // Existing key
-        db.set("e".into(), "0".into()).await;
+        db.set("e".into(), "0".into()).await.unwrap();
         assert_eq!(
             db.decrby("e".into(), i64::MIN).await,
-            Err("increment or decrement would overflow")
+            Err(DbError::Overflow("increment or decrement would overflow"))
         );
         assert_eq!(db.get("e").await.as_deref(), Some("0"));
         // Expired key
-        db.set_with_ttl("x".into(), "5".into(), Some(0)).await;
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        db.set_with_ttl("x".into(), "5".into(), Some(0))
+            .await
+            .unwrap();
         assert_eq!(
             db.decrby("x".into(), i64::MIN).await,
-            Err("increment or decrement would overflow")
+            Err(DbError::Overflow("increment or decrement would overflow"))
         );
     }
 
     #[tokio::test]
     async fn del_on_expired_key_returns_zero() {
         let db = Db::new();
-        db.set_with_ttl("x".into(), "v".into(), Some(0)).await;
-        db.set("y".into(), "v".into()).await;
+        db.set_with_ttl("x".into(), "v".into(), Some(0))
+            .await
+            .unwrap();
+        db.set("y".into(), "v".into()).await.unwrap();
         assert_eq!(db.del(&["x".to_string(), "y".to_string()]).await, 1);
         assert_eq!(db.del(&["x".to_string()]).await, 0);
         assert_eq!(db.len().await, 0);
@@ -695,7 +1502,9 @@ mod tests {
     #[tokio::test]
     async fn reads_of_expired_key_return_none_without_mutation() {
         let db = Db::new();
-        db.set_with_ttl("x".into(), "v".into(), Some(0)).await;
+        db.set_with_ttl("x".into(), "v".into(), Some(0))
+            .await
+            .unwrap();
         assert_eq!(db.get("x").await, None);
         assert_eq!(db.mget(&["x".to_string()]).await, vec![None]);
         assert_eq!(db.exists(&["x".to_string()]).await, 0);
@@ -710,12 +1519,9 @@ mod tests {
     #[tokio::test]
     async fn incrby_works() {
         let db = Db::new();
-        // Test basic INCRBY
         assert_eq!(db.incrby("counter".into(), 5).await.unwrap(), 5);
         assert_eq!(db.incrby("counter".into(), 3).await.unwrap(), 8);
-        // Test negative delta
         assert_eq!(db.incrby("counter".into(), -2).await.unwrap(), 6);
-        // Test starting from non-existing key with negative delta
         assert_eq!(db.incrby("neg".into(), -10).await.unwrap(), -10);
         assert_eq!(db.incrby("neg".into(), 5).await.unwrap(), -5);
     }
@@ -728,8 +1534,11 @@ mod tests {
             ("user:2".into(), "b".into()),
             ("session:9".into(), "c".into()),
         ])
-        .await;
-        db.set_with_ttl("temp".into(), "x".into(), Some(0)).await;
+        .await
+        .unwrap();
+        db.set_with_ttl("temp".into(), "x".into(), Some(0))
+            .await
+            .unwrap();
 
         assert_eq!(db.keys("user:*").await, vec!["user:1", "user:2"]);
         assert_eq!(db.keys("user:?").await, vec!["user:1", "user:2"]);
@@ -740,23 +1549,24 @@ mod tests {
     #[tokio::test]
     async fn strlen_and_append_work() {
         let db = Db::new();
-        // STRLEN on non-existing key returns 0
         assert_eq!(db.strlen("mystr").await, 0);
 
-        // APPEND to non-existing key creates it
-        assert_eq!(db.append("mystr".into(), "Hello".into()).await, 5);
+        assert_eq!(db.append("mystr".into(), "Hello".into()).await.unwrap(), 5);
         assert_eq!(db.strlen("mystr").await, 5);
         assert_eq!(db.get("mystr").await, Some("Hello".into()));
 
-        // APPEND to existing key appends value
-        assert_eq!(db.append("mystr".into(), " World".into()).await, 11);
+        assert_eq!(
+            db.append("mystr".into(), " World".into()).await.unwrap(),
+            11
+        );
         assert_eq!(db.strlen("mystr").await, 11);
         assert_eq!(db.get("mystr").await, Some("Hello World".into()));
 
-        // Test expired key behavior
-        db.set_with_ttl("temp_str".into(), "abc".into(), Some(0)).await;
+        db.set_with_ttl("temp_str".into(), "abc".into(), Some(0))
+            .await
+            .unwrap();
         assert_eq!(db.strlen("temp_str").await, 0);
-        assert_eq!(db.append("temp_str".into(), "xyz".into()).await, 3);
+        assert_eq!(db.append("temp_str".into(), "xyz".into()).await.unwrap(), 3);
         assert_eq!(db.get("temp_str").await, Some("xyz".into()));
     }
 
@@ -768,12 +1578,15 @@ mod tests {
             eviction_policy: EvictionPolicy::VolatileTtl,
         });
 
-        db.set("persist".into(), "keep".into()).await;
-        db.set_with_ttl("ttl_long".into(), "v1".into(), Some(300)).await;
-        db.set_with_ttl("ttl_short".into(), "v2".into(), Some(10)).await;
+        db.set("persist".into(), "keep".into()).await.unwrap();
+        db.set_with_ttl("ttl_long".into(), "v1".into(), Some(300))
+            .await
+            .unwrap();
+        db.set_with_ttl("ttl_short".into(), "v2".into(), Some(10))
+            .await
+            .unwrap();
 
-        // Inserting a 4th key triggers eviction of `ttl_short` (earliest TTL).
-        db.set("new_key".into(), "v3".into()).await;
+        db.set("new_key".into(), "v3".into()).await.unwrap();
 
         assert_eq!(db.len().await, 3);
         assert_eq!(db.get("ttl_short").await, None);
@@ -781,8 +1594,7 @@ mod tests {
         assert_eq!(db.get("ttl_long").await.as_deref(), Some("v1"));
         assert_eq!(db.get("new_key").await.as_deref(), Some("v3"));
 
-        // Inserting a 5th key evicts `ttl_long` next (remaining volatile key).
-        db.set("another".into(), "v4".into()).await;
+        db.set("another".into(), "v4".into()).await.unwrap();
         assert_eq!(db.get("ttl_long").await, None);
         assert_eq!(db.len().await, 3);
     }
@@ -795,13 +1607,12 @@ mod tests {
             eviction_policy: EvictionPolicy::AllKeysLru,
         });
 
-        db.set("k1".into(), "v1".into()).await;
-        db.set("k2".into(), "v2".into()).await;
+        db.set("k1".into(), "v1".into()).await.unwrap();
+        db.set("k2".into(), "v2".into()).await.unwrap();
 
-        // Touch k1 via read lock so k2 becomes the least recently used.
         assert_eq!(db.get("k1").await.as_deref(), Some("v1"));
 
-        db.set("k3".into(), "v3".into()).await;
+        db.set("k3".into(), "v3".into()).await.unwrap();
 
         assert_eq!(db.len().await, 2);
         assert_eq!(db.get("k2").await, None);
@@ -817,14 +1628,17 @@ mod tests {
             eviction_policy: EvictionPolicy::VolatileLru,
         });
 
-        db.set("persist".into(), "p".into()).await;
-        db.set_with_ttl("v1".into(), "a".into(), Some(100)).await;
-        db.set_with_ttl("v2".into(), "b".into(), Some(100)).await;
+        db.set("persist".into(), "p".into()).await.unwrap();
+        db.set_with_ttl("v1".into(), "a".into(), Some(100))
+            .await
+            .unwrap();
+        db.set_with_ttl("v2".into(), "b".into(), Some(100))
+            .await
+            .unwrap();
 
-        // Touch v1 so v2 is the LRU volatile key.
         assert_eq!(db.get("v1").await.as_deref(), Some("a"));
 
-        db.set("v3".into(), "c".into()).await;
+        db.set("v3".into(), "c".into()).await.unwrap();
         assert_eq!(db.get("v2").await, None);
         assert_eq!(db.get("persist").await.as_deref(), Some("p"));
         assert_eq!(db.get("v1").await.as_deref(), Some("a"));
@@ -841,13 +1655,12 @@ mod tests {
         });
 
         let payload = "x".repeat(100);
-        db.set("k1".into(), payload.clone()).await;
-        db.set("k2".into(), payload.clone()).await;
+        db.set("k1".into(), payload.clone()).await.unwrap();
+        db.set("k2".into(), payload.clone()).await.unwrap();
         assert_eq!(db.used_memory().await, single_entry_size * 2);
 
-        // Accessing k1 makes k2 the LRU victim when k3 pushes memory over the cap.
         let _ = db.get("k1").await;
-        db.set("k3".into(), payload).await;
+        db.set("k3".into(), payload).await.unwrap();
 
         assert!(db.used_memory().await <= single_entry_size * 2);
         assert_eq!(db.get("k2").await, None);
@@ -871,7 +1684,8 @@ mod tests {
             let db_w = db.clone();
             handles.push(tokio::spawn(async move {
                 for i in 0..50 {
-                    db_w.set(format!("k:{}:{}", writer_id, i), format!("v:{}", i))
+                    let _ = db_w
+                        .set(format!("k:{}:{}", writer_id, i), format!("v:{}", i))
                         .await;
                 }
             }));
@@ -889,5 +1703,208 @@ mod tests {
             h.await.unwrap();
         }
         assert!(db.len().await <= 8);
+    }
+
+    // -------------------------------------------------------------------------
+    // Batch 3.1 Regression Tests: NEW-04A, NEW-04B, REG-02, NEW-05
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn new_04a_rejects_oversized_value_without_evicting_existing_keys() {
+        let limit = entry_memory_bytes(2, 20) * 2;
+        let db = Db::with_config(DbConfig {
+            max_memory_bytes: Some(limit),
+            max_keys: None,
+            eviction_policy: EvictionPolicy::AllKeysLru,
+        });
+
+        db.set("k1".into(), "hello".into()).await.unwrap();
+        db.set("k2".into(), "world".into()).await.unwrap();
+
+        // Single value exceeds total memory budget -> must fail without evicting k1/k2.
+        let oversized = "z".repeat(limit + 10);
+        assert!(matches!(
+            db.set("k3".into(), oversized.clone()).await,
+            Err(DbError::OutOfMemory(_))
+        ));
+        assert_eq!(db.get("k1").await.as_deref(), Some("hello"));
+        assert_eq!(db.get("k2").await.as_deref(), Some("world"));
+        assert_eq!(db.get("k3").await, None);
+
+        // Overwriting existing key k1 with oversized value preserves original value.
+        assert!(matches!(
+            db.set("k1".into(), oversized).await,
+            Err(DbError::OutOfMemory(_))
+        ));
+        assert_eq!(db.get("k1").await.as_deref(), Some("hello"));
+        assert_eq!(db.get("k2").await.as_deref(), Some("world"));
+    }
+
+    #[tokio::test]
+    async fn new_04a_rejects_mutations_when_max_keys_is_zero() {
+        let db = Db::with_config(DbConfig {
+            max_memory_bytes: None,
+            max_keys: Some(0),
+            eviction_policy: EvictionPolicy::AllKeysLru,
+        });
+
+        assert!(matches!(
+            db.set("a".into(), "1".into()).await,
+            Err(DbError::OutOfMemory(_))
+        ));
+        assert!(matches!(
+            db.incr("counter".into()).await,
+            Err(DbError::OutOfMemory(_))
+        ));
+        assert!(matches!(
+            db.append("s".into(), "hi".into()).await,
+            Err(DbError::OutOfMemory(_))
+        ));
+        assert_eq!(db.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn new_04a_volatile_policies_reject_when_no_volatile_keys_exist() {
+        for policy in [EvictionPolicy::VolatileTtl, EvictionPolicy::VolatileLru] {
+            let db = Db::with_config(DbConfig {
+                max_memory_bytes: None,
+                max_keys: Some(2),
+                eviction_policy: policy,
+            });
+            db.set("p1".into(), "v1".into()).await.unwrap();
+            db.set("p2".into(), "v2".into()).await.unwrap();
+
+            assert!(matches!(
+                db.set("p3".into(), "v3".into()).await,
+                Err(DbError::OutOfMemory(_))
+            ));
+            assert_eq!(db.len().await, 2);
+            assert_eq!(db.get("p1").await.as_deref(), Some("v1"));
+            assert_eq!(db.get("p2").await.as_deref(), Some("v2"));
+            assert_eq!(db.get("p3").await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn new_04a_append_exceeding_memory_budget_preserves_state() {
+        let budget = entry_memory_bytes(2, 20) + entry_memory_bytes(2, 5);
+        let db = Db::with_config(DbConfig {
+            max_memory_bytes: Some(budget),
+            max_keys: None,
+            eviction_policy: EvictionPolicy::AllKeysLru,
+        });
+
+        db.set("k1".into(), "12345".into()).await.unwrap();
+        db.set("k2".into(), "abcde".into()).await.unwrap();
+
+        // Appending enough bytes so k1 alone exceeds `budget` must fail without
+        // mutating k1 or evicting k2.
+        let huge_suffix = "x".repeat(budget);
+        assert!(matches!(
+            db.append("k1".into(), huge_suffix).await,
+            Err(DbError::OutOfMemory(_))
+        ));
+        assert_eq!(db.get("k1").await.as_deref(), Some("12345"));
+        assert_eq!(db.get("k2").await.as_deref(), Some("abcde"));
+    }
+
+    #[tokio::test]
+    async fn new_04b_mset_atomic_capacity_admission_and_duplicate_keys() {
+        let db = Db::with_config(DbConfig {
+            max_memory_bytes: None,
+            max_keys: Some(2),
+            eviction_policy: EvictionPolicy::AllKeysLru,
+        });
+
+        db.set("keep".into(), "orig".into()).await.unwrap();
+
+        // Impossible 3-key MSET must fail atomically without evicting `keep` or partial commit.
+        let err = db
+            .mset(&[
+                ("a".into(), "1".into()),
+                ("b".into(), "2".into()),
+                ("c".into(), "3".into()),
+            ])
+            .await;
+        assert!(matches!(err, Err(DbError::OutOfMemory(_))));
+        assert_eq!(db.get("keep").await.as_deref(), Some("orig"));
+        assert_eq!(db.get("a").await, None);
+        assert_eq!(db.get("b").await, None);
+        assert_eq!(db.get("c").await, None);
+
+        // Duplicate keys in one MSET collapse to 2 distinct keys (last-write-wins) and succeed.
+        db.mset(&[
+            ("a".into(), "first".into()),
+            ("b".into(), "two".into()),
+            ("a".into(), "second".into()),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(db.len().await, 2);
+        assert_eq!(db.get("a").await.as_deref(), Some("second"));
+        assert_eq!(db.get("b").await.as_deref(), Some("two"));
+        assert_eq!(db.get("keep").await, None);
+    }
+
+    #[tokio::test]
+    async fn reg_02_enforces_consistent_max_value_len_on_set_and_append() {
+        let db = Db::new();
+        let exact = "a".repeat(MAX_VALUE_LEN);
+        db.set("exact".into(), exact).await.unwrap();
+        assert_eq!(db.strlen("exact").await, MAX_VALUE_LEN as i64);
+
+        // Appending 1 more byte exceeds MAX_VALUE_LEN and must fail without mutating.
+        assert!(matches!(
+            db.append("exact".into(), "b".into()).await,
+            Err(DbError::ValueTooLarge(_))
+        ));
+        assert_eq!(db.strlen("exact").await, MAX_VALUE_LEN as i64);
+
+        // Direct SET over MAX_VALUE_LEN is rejected.
+        let too_big = "a".repeat(MAX_VALUE_LEN + 1);
+        assert!(matches!(
+            db.set("too_big".into(), too_big).await,
+            Err(DbError::ValueTooLarge(_))
+        ));
+        assert_eq!(db.get("too_big").await, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn new_05_concurrent_lru_timestamps_never_regress() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let clock = Arc::new(AtomicU64::new(0));
+            let entry = Arc::new(Entry {
+                value: "hot".into(),
+                deadline: None,
+                last_accessed: AtomicU64::new(0),
+            });
+
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let clock = Arc::clone(&clock);
+                let entry = Arc::clone(&entry);
+                handles.push(tokio::spawn(async move {
+                    let mut observed_prev = 0u64;
+                    for _ in 0..25_000 {
+                        entry.touch(&clock);
+                        let cur = entry.last_access_tick();
+                        assert!(
+                            cur >= observed_prev,
+                            "LRU timestamp regressed: {} < {}",
+                            cur,
+                            observed_prev
+                        );
+                        observed_prev = cur;
+                    }
+                }));
+            }
+
+            for h in handles {
+                h.await.unwrap();
+            }
+            assert_eq!(entry.last_access_tick(), 100_000);
+        })
+        .await
+        .expect("concurrent LRU test timed out (possible deadlock)");
     }
 }
