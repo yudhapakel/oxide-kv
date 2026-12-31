@@ -259,3 +259,131 @@ fn e2e_p_06_fail_closed_on_corrupted_truncated_and_unreadable_files() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_batch_3_2_deterministic_expiration_recovery_across_server_restarts() {
+    let dir = temp_dir("b32_ttl");
+    let rdb_path = dir.join("dump.rdb");
+    let aof_path = dir.join("appendonly.aof");
+
+    // Instance 1: exercise TTL-R01, TTL-R02, TTL-R03, TTL-R04, TTL-R05, and TTL-R06 over real TCP.
+    {
+        let addr = free_addr();
+        let _server = spawn_server(&addr, &rdb_path, &aof_path, &[]);
+        let mut client = connect_with_retry(&addr);
+
+        // TTL-R01: SET EX -> PERSIST before original deadline.
+        assert_eq!(
+            send_cmd(&mut client, &["SET", "session", "active", "EX", "1"]),
+            "+OK\r\n"
+        );
+        assert_eq!(send_cmd(&mut client, &["PERSIST", "session"]), ":1\r\n");
+
+        // TTL-R02: SET EX -> INCRBY before expiration.
+        assert_eq!(
+            send_cmd(&mut client, &["SET", "counter", "100", "EX", "1"]),
+            "+OK\r\n"
+        );
+        assert_eq!(
+            send_cmd(&mut client, &["INCRBY", "counter", "5"]),
+            ":105\r\n"
+        );
+
+        // TTL-R03: SET EX -> DECRBY before expiration.
+        assert_eq!(
+            send_cmd(&mut client, &["SET", "down", "100", "EX", "1"]),
+            "+OK\r\n"
+        );
+        assert_eq!(send_cmd(&mut client, &["DECRBY", "down", "5"]), ":95\r\n");
+
+        // TTL-R04: SET EX -> APPEND before expiration.
+        assert_eq!(
+            send_cmd(&mut client, &["SET", "note", "hello", "EX", "1"]),
+            "+OK\r\n"
+        );
+        assert_eq!(
+            send_cmd(&mut client, &["APPEND", "note", "_world"]),
+            ":11\r\n"
+        );
+
+        // TTL-R05: SET EX -> extend TTL with EXPIRE 60 before old deadline passes.
+        assert_eq!(
+            send_cmd(&mut client, &["SET", "tok", "v1", "EX", "1"]),
+            "+OK\r\n"
+        );
+        assert_eq!(send_cmd(&mut client, &["EXPIRE", "tok", "60"]), ":1\r\n");
+
+        // TTL-R06: SET EX -> BGSAVE -> PERSIST after snapshot, before old deadline passes.
+        assert_eq!(
+            send_cmd(&mut client, &["SET", "snap_sess", "active", "EX", "1"]),
+            "+OK\r\n"
+        );
+        assert_eq!(
+            send_cmd(&mut client, &["BGSAVE"]),
+            "+Background saving started\r\n"
+        );
+        let tmp_path = dir.join("dump.rdb.tmp");
+        let mut saved = false;
+        for _ in 0..100 {
+            if rdb_path.exists() && !tmp_path.exists() {
+                saved = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saved, "dump.rdb was not created before TTL elapsed");
+        assert_eq!(send_cmd(&mut client, &["PERSIST", "snap_sess"]), ":1\r\n");
+    }
+
+    // Wait past all original 1-second expiration deadlines.
+    std::thread::sleep(Duration::from_millis(1250));
+
+    // Instance 2: restart server and verify deterministic expiration recovery.
+    {
+        let addr = free_addr();
+        let _server = spawn_server(&addr, &rdb_path, &aof_path, &[]);
+        let mut client = connect_with_retry(&addr);
+
+        // TTL-R01: persisted session survives.
+        assert_eq!(
+            send_cmd(&mut client, &["GET", "session"]),
+            "$6\r\nactive\r\n"
+        );
+        assert_eq!(send_cmd(&mut client, &["TTL", "session"]), ":-1\r\n");
+
+        // TTL-R02: pre-expiry INCRBY expires cleanly (must NOT become permanent 5).
+        assert_eq!(send_cmd(&mut client, &["GET", "counter"]), "$-1\r\n");
+        assert_eq!(send_cmd(&mut client, &["TTL", "counter"]), ":-2\r\n");
+
+        // TTL-R03: pre-expiry DECRBY expires cleanly (must NOT become permanent -5).
+        assert_eq!(send_cmd(&mut client, &["GET", "down"]), "$-1\r\n");
+        assert_eq!(send_cmd(&mut client, &["TTL", "down"]), ":-2\r\n");
+
+        // TTL-R04: pre-expiry APPEND expires cleanly (must NOT become permanent "_world").
+        assert_eq!(send_cmd(&mut client, &["GET", "note"]), "$-1\r\n");
+
+        // TTL-R05: extended token remains active with positive TTL.
+        assert_eq!(send_cmd(&mut client, &["GET", "tok"]), "$2\r\nv1\r\n");
+        let ttl_resp = send_cmd(&mut client, &["TTL", "tok"]);
+        let ttl_secs: i64 = ttl_resp
+            .trim()
+            .strip_prefix(':')
+            .expect("TTL integer reply")
+            .parse()
+            .unwrap();
+        assert!(
+            ttl_secs > 30,
+            "expected extended TTL > 30s, got {}",
+            ttl_secs
+        );
+
+        // TTL-R06: snapshotted expiring key persisted after BGSAVE survives.
+        assert_eq!(
+            send_cmd(&mut client, &["GET", "snap_sess"]),
+            "$6\r\nactive\r\n"
+        );
+        assert_eq!(send_cmd(&mut client, &["TTL", "snap_sess"]), ":-1\r\n");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

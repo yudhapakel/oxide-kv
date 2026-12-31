@@ -93,13 +93,16 @@ pub struct Deadline {
 
 impl Deadline {
     pub fn from_ttl_secs(secs: u64) -> Self {
+        Self::from_ttl_ms(secs.saturating_mul(1000))
+    }
+
+    pub fn from_ttl_ms(ms: u64) -> Self {
         let now_instant = Instant::now();
         let now_ms = current_unix_ms();
-        let dur = Duration::from_secs(secs);
-        let dur_ms = secs.saturating_mul(1000);
+        let dur = Duration::from_millis(ms);
         Self {
             instant: now_instant + dur,
-            unix_ms: now_ms.saturating_add(dur_ms),
+            unix_ms: now_ms.saturating_add(ms),
         }
     }
 
@@ -124,6 +127,10 @@ pub fn current_unix_ms() -> u64 {
 }
 
 /// Validated, pre-admitted mutation ready to be persisted to AOF and committed to memory.
+///
+/// Every variant carries its complete deterministic resulting state (computed value
+/// and resulting absolute deadline) so both AOF persistence and in-memory commit
+/// represent the exact same state-independent outcome.
 #[derive(Clone, Debug)]
 pub enum PreparedMutation {
     Set {
@@ -143,7 +150,6 @@ pub enum PreparedMutation {
     },
     IncrBy {
         key: String,
-        delta: i64,
         new_value: String,
         new_num: i64,
         deadline: Option<Deadline>,
@@ -151,7 +157,6 @@ pub enum PreparedMutation {
     },
     DecrBy {
         key: String,
-        delta: i64,
         new_value: String,
         new_num: i64,
         deadline: Option<Deadline>,
@@ -159,7 +164,6 @@ pub enum PreparedMutation {
     },
     Append {
         key: String,
-        suffix: String,
         new_value: String,
         new_len: i64,
         deadline: Option<Deadline>,
@@ -167,12 +171,45 @@ pub enum PreparedMutation {
     },
     Expire {
         key: String,
+        value: String,
         deadline: Deadline,
     },
     Persist {
         key: String,
+        value: String,
     },
     FlushDb,
+}
+
+fn format_deterministic_set(key: &str, value: &str, deadline: Option<Deadline>) -> Vec<String> {
+    match deadline {
+        Some(d) => vec![
+            "SET".into(),
+            key.to_string(),
+            value.to_string(),
+            "PXAT".into(),
+            d.unix_ms.to_string(),
+        ],
+        None => vec!["SET".into(), key.to_string(), value.to_string()],
+    }
+}
+
+/// Returns `true` if `cmd_args` is a state-independent deterministic AOF command
+/// whose replay outcome never depends on whether prior historical entries expired.
+pub fn is_deterministic_aof_command(cmd_args: &[String]) -> bool {
+    let Some(first) = cmd_args.first() else {
+        return false;
+    };
+    let cmd = first.to_uppercase();
+    match cmd.as_str() {
+        "SET" => {
+            cmd_args.len() == 3 || (cmd_args.len() == 5 && cmd_args[3].eq_ignore_ascii_case("PXAT"))
+        }
+        "MSET" => cmd_args.len() >= 3 && (cmd_args.len() - 1).is_multiple_of(2),
+        "DEL" => cmd_args.len() >= 2,
+        "FLUSHDB" => cmd_args.len() == 1,
+        _ => false,
+    }
 }
 
 impl PreparedMutation {
@@ -191,8 +228,8 @@ impl PreparedMutation {
         }
     }
 
-    /// Converts the prepared mutation into authoritative AOF command tokens
-    /// (with absolute expiration timestamps in Unix epoch ms).
+    /// Converts the prepared mutation into deterministic, state-independent AOF command
+    /// tokens (emitting resulting `SET [PXAT]`, `MSET`, `DEL`, or `FLUSHDB` records).
     pub fn to_aof_command(&self) -> Vec<String> {
         match self {
             PreparedMutation::Set {
@@ -200,16 +237,7 @@ impl PreparedMutation {
                 value,
                 deadline,
                 ..
-            } => match deadline {
-                Some(d) => vec![
-                    "SET".into(),
-                    key.clone(),
-                    value.clone(),
-                    "PXAT".into(),
-                    d.unix_ms.to_string(),
-                ],
-                None => vec!["SET".into(), key.clone(), value.clone()],
-            },
+            } => format_deterministic_set(key, value, *deadline),
             PreparedMutation::Mset { pairs, .. } => {
                 let mut cmd = Vec::with_capacity(1 + pairs.len() * 2);
                 cmd.push("MSET".into());
@@ -225,23 +253,30 @@ impl PreparedMutation {
                 cmd.extend(keys.iter().cloned());
                 cmd
             }
-            PreparedMutation::IncrBy { key, delta, .. } => {
-                vec!["INCRBY".into(), key.clone(), delta.to_string()]
+            PreparedMutation::IncrBy {
+                key,
+                new_value,
+                deadline,
+                ..
             }
-            PreparedMutation::DecrBy { key, delta, .. } => {
-                vec!["DECRBY".into(), key.clone(), delta.to_string()]
+            | PreparedMutation::DecrBy {
+                key,
+                new_value,
+                deadline,
+                ..
             }
-            PreparedMutation::Append { key, suffix, .. } => {
-                vec!["APPEND".into(), key.clone(), suffix.clone()]
-            }
-            PreparedMutation::Expire { key, deadline } => {
-                vec![
-                    "PEXPIREAT".into(),
-                    key.clone(),
-                    deadline.unix_ms.to_string(),
-                ]
-            }
-            PreparedMutation::Persist { key } => vec!["PERSIST".into(), key.clone()],
+            | PreparedMutation::Append {
+                key,
+                new_value,
+                deadline,
+                ..
+            } => format_deterministic_set(key, new_value, *deadline),
+            PreparedMutation::Expire {
+                key,
+                value,
+                deadline,
+            } => format_deterministic_set(key, value, Some(*deadline)),
+            PreparedMutation::Persist { key, value } => format_deterministic_set(key, value, None),
             PreparedMutation::FlushDb => vec!["FLUSHDB".into()],
         }
     }
@@ -542,17 +577,19 @@ impl DbInner {
             } => {
                 self.insert_entry(key.clone(), new_value.clone(), *deadline, tick);
             }
-            PreparedMutation::Expire { key, deadline } => {
-                if let Some(entry) = self.entries.get_mut(key) {
-                    entry.deadline = Some(*deadline);
-                    entry.set_access_tick(tick);
-                }
+            PreparedMutation::Expire {
+                key,
+                value,
+                deadline,
+            } => {
+                // Deterministically write captured value + new deadline so an intervening
+                // purge_expired() cannot silently drop the intended mutation outcome.
+                self.insert_entry(key.clone(), value.clone(), Some(*deadline), tick);
             }
-            PreparedMutation::Persist { key } => {
-                if let Some(entry) = self.entries.get_mut(key) {
-                    entry.deadline = None;
-                    entry.set_access_tick(tick);
-                }
+            PreparedMutation::Persist { key, value } => {
+                // Deterministically write captured value with no deadline so an intervening
+                // purge_expired() cannot silently drop the persisted entry.
+                self.insert_entry(key.clone(), value.clone(), None, tick);
             }
             PreparedMutation::FlushDb => {
                 self.entries.clear();
@@ -698,7 +735,34 @@ impl Db {
         ttl_secs: Option<u64>,
     ) -> Result<PreparedMutation, DbError> {
         validate_key_value_sizes(&key, value.len())?;
+        // Immediate expiration (`EX 0`) resolves deterministically to `DEL key`.
+        if ttl_secs == Some(0) {
+            return Ok(PreparedMutation::Del {
+                keys: vec![key],
+                deleted_count: 0,
+            });
+        }
         let deadline = ttl_secs.map(Deadline::from_ttl_secs);
+        let now = Instant::now();
+        let inner = self.inner.read().await;
+        let evict = inner.plan_evictions(&self.config, &[(&key, value.len())], now)?;
+        Ok(PreparedMutation::Set {
+            key,
+            value,
+            deadline,
+            evict,
+        })
+    }
+
+    #[cfg(test)]
+    pub async fn plan_set_with_ttl_ms(
+        &self,
+        key: String,
+        value: String,
+        ttl_ms: u64,
+    ) -> Result<PreparedMutation, DbError> {
+        validate_key_value_sizes(&key, value.len())?;
+        let deadline = Some(Deadline::from_ttl_ms(ttl_ms));
         let now = Instant::now();
         let inner = self.inner.read().await;
         let evict = inner.plan_evictions(&self.config, &[(&key, value.len())], now)?;
@@ -772,7 +836,6 @@ impl Db {
         let evict = inner.plan_evictions(&self.config, &[(&key, new_value.len())], now)?;
         Ok(PreparedMutation::IncrBy {
             key,
-            delta,
             new_value,
             new_num,
             deadline,
@@ -806,7 +869,6 @@ impl Db {
         let evict = inner.plan_evictions(&self.config, &[(&key, new_value.len())], now)?;
         Ok(PreparedMutation::DecrBy {
             key,
-            delta,
             new_value,
             new_num,
             deadline,
@@ -838,7 +900,6 @@ impl Db {
         new_value.push_str(&suffix);
         Ok(PreparedMutation::Append {
             key,
-            suffix,
             new_len: projected_len as i64,
             new_value,
             deadline,
@@ -850,10 +911,21 @@ impl Db {
         let now = Instant::now();
         let inner = self.inner.read().await;
         match inner.entries.get(key) {
-            Some(entry) if !entry.is_expired_at(now) => Some(PreparedMutation::Expire {
-                key: key.to_string(),
-                deadline: Deadline::from_ttl_secs(seconds),
-            }),
+            Some(entry) if !entry.is_expired_at(now) => {
+                if seconds == 0 {
+                    // Immediate expiration deletes the active key deterministically.
+                    Some(PreparedMutation::Del {
+                        keys: vec![key.to_string()],
+                        deleted_count: 1,
+                    })
+                } else {
+                    Some(PreparedMutation::Expire {
+                        key: key.to_string(),
+                        value: entry.value.clone(),
+                        deadline: Deadline::from_ttl_secs(seconds),
+                    })
+                }
+            }
             _ => None,
         }
     }
@@ -865,6 +937,7 @@ impl Db {
             Some(entry) if !entry.is_expired_at(now) && entry.deadline.is_some() => {
                 Some(PreparedMutation::Persist {
                     key: key.to_string(),
+                    value: entry.value.clone(),
                 })
             }
             _ => None,
@@ -1118,7 +1191,6 @@ impl Db {
         let evict = inner.plan_evictions(&self.config, &[(&key, new_value.len())], now)?;
         let prepared = PreparedMutation::IncrBy {
             key,
-            delta,
             new_value,
             new_num,
             deadline,
@@ -1161,7 +1233,6 @@ impl Db {
         let evict = inner.plan_evictions(&self.config, &[(&key, new_value.len())], now)?;
         let prepared = PreparedMutation::DecrBy {
             key,
-            delta,
             new_value,
             new_num,
             deadline,
@@ -1342,7 +1413,6 @@ impl Db {
         new_value.push_str(&val);
         let prepared = PreparedMutation::Append {
             key,
-            suffix: val,
             new_len: projected_len as i64,
             new_value,
             deadline,

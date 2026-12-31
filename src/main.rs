@@ -63,12 +63,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.final_seq
     );
 
-    let reaper_db = engine.db().clone();
+    let reaper_engine = engine.clone();
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_millis(500));
         loop {
             ticker.tick().await;
-            let purged = reaper_db.purge_expired().await;
+            let purged = reaper_engine.purge_expired().await;
             if purged > 0 {
                 println!("[reaper] Purged {} expired key(s) from memory", purged);
             }

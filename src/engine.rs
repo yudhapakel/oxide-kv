@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::aof::Aof;
-use crate::db::{Db, DbConfig, DbError, PreparedMutation};
+use crate::db::{Db, DbConfig, DbError, PreparedMutation, is_deterministic_aof_command};
 use crate::rdb::RdbSaver;
 
 /// Summary returned after successful fail-closed startup recovery.
@@ -156,6 +156,13 @@ impl StorageEngine {
                     aof_records_skipped += 1;
                     continue;
                 }
+                if !is_deterministic_aof_command(&rec.cmd_args) {
+                    let op = rec.cmd_args.first().map(String::as_str).unwrap_or("");
+                    return Err(EngineError::Recovery(format!(
+                        "AOF seq={} contains legacy state-dependent command '{}' which cannot be deterministically recovered under expiration semantics; archive or migrate legacy OXAOF2 files via an up-to-date snapshot before upgrading",
+                        rec.seq, op
+                    )));
+                }
                 db.apply_recovered_record(rec.seq, &rec.evicted_keys, &rec.cmd_args)
                     .await
                     .map_err(|e| {
@@ -229,6 +236,19 @@ impl StorageEngine {
     ) -> Result<(), EngineError> {
         let _gate = self.mutation_gate.lock().await;
         let prepared = self.db.plan_set(key, value, ttl_secs).await?;
+        self.persist_and_commit(&prepared).await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn set_with_ttl_ms(
+        &self,
+        key: String,
+        value: String,
+        ttl_ms: u64,
+    ) -> Result<(), EngineError> {
+        let _gate = self.mutation_gate.lock().await;
+        let prepared = self.db.plan_set_with_ttl_ms(key, value, ttl_ms).await?;
         self.persist_and_commit(&prepared).await?;
         Ok(())
     }
@@ -315,6 +335,14 @@ impl StorageEngine {
         &self,
     ) -> Result<tokio::task::JoinHandle<Result<usize, io::Error>>, &'static str> {
         self.rdb.bgsave(&self.db).await
+    }
+
+    /// Actively purge expired keys from memory, serialized on `mutation_gate`
+    /// so the background reaper never races with an in-flight mutation commit
+    /// while preserving strict lock ordering (`mutation_gate` -> `Db::inner`).
+    pub async fn purge_expired(&self) -> usize {
+        let _gate = self.mutation_gate.lock().await;
+        self.db.purge_expired().await
     }
 }
 
@@ -472,11 +500,13 @@ mod tests {
                         eng.append("trace".into(), format!("{},", worker))
                             .await
                             .unwrap();
-                        if worker == 0
-                            && i == 10
-                            && let Ok(h) = eng.bgsave().await
-                        {
-                            let _ = h.await.unwrap();
+                        if worker == 0 && i == 10 {
+                            let h = eng.bgsave().await.expect("bgsave must start");
+                            let saved = h
+                                .await
+                                .expect("bgsave worker task panicked")
+                                .expect("bgsave I/O failed");
+                            assert!(saved > 0, "bgsave must snapshot active keys");
                         }
                     }
                 }));
@@ -505,11 +535,18 @@ mod tests {
             assert_eq!(live_total.as_deref(), Some("80"));
             drop(engine);
 
-            // Recover and assert bit-for-bit equivalence with final live state.
+            // Recover and assert bit-for-bit equivalence with final live state,
+            // explicitly verifying the RDB snapshot sequence was loaded.
             let (recovered, report) =
                 StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
                     .await
                     .unwrap();
+            let snap_seq = report
+                .rdb_snapshot_seq
+                .expect("recovery must include the RDB snapshot created during concurrent writes");
+            assert!(snap_seq > 0 && snap_seq <= live_seq);
+            assert_eq!(report.aof_records_skipped as u64, snap_seq);
+            assert_eq!(report.aof_records_replayed as u64, live_seq - snap_seq);
             assert_eq!(report.final_seq, live_seq);
             assert_eq!(recovered.db().get("shared").await, live_shared);
             assert_eq!(recovered.db().get("total").await, live_total);
@@ -625,6 +662,475 @@ mod tests {
             .err()
             .expect("stale AOF behind RDB must fail closed");
         assert!(err.to_string().contains("inconsistent persistence state"));
+
+        cleanup_paths(&rdb_path, &aof_path);
+    }
+
+    // -------------------------------------------------------------------------
+    // Batch 3.2 Regression Tests: TTL-R01 .. TTL-R08 (B31-01 & B31-03)
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn ttl_r01_set_ex_then_persist_survives_past_original_deadline_on_restart() {
+        let (rdb_path, aof_path) = unique_paths("ttl_r01");
+        {
+            let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+                .await
+                .unwrap();
+            engine
+                .set_with_ttl_ms("session".into(), "active".into(), 180)
+                .await
+                .unwrap();
+            // Confirm key is active before calling PERSIST.
+            assert_eq!(engine.db().exists(&["session".into()]).await, 1);
+            assert_eq!(engine.persist("session").await.unwrap(), 1);
+            assert_eq!(engine.db().ttl("session").await, -1);
+            assert_eq!(engine.db().get("session").await.as_deref(), Some("active"));
+        }
+
+        // Wait past the original 180ms expiration deadline.
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+
+        let (recovered, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.db().get("session").await.as_deref(),
+            Some("active")
+        );
+        assert_eq!(recovered.db().ttl("session").await, -1);
+
+        cleanup_paths(&rdb_path, &aof_path);
+    }
+
+    #[tokio::test]
+    async fn ttl_r02_set_ex_then_incrby_before_and_after_expiry_recovery() {
+        let (rdb_path, aof_path) = unique_paths("ttl_r02");
+        {
+            let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+                .await
+                .unwrap();
+
+            // Key 1: INCRBY executed strictly BEFORE expiration -> must inherit TTL and expire.
+            engine
+                .set_with_ttl_ms("before_exp".into(), "100".into(), 180)
+                .await
+                .unwrap();
+            assert_eq!(engine.db().exists(&["before_exp".into()]).await, 1);
+            assert_eq!(engine.incrby("before_exp".into(), 5).await.unwrap(), 105);
+            assert_eq!(engine.db().get("before_exp").await.as_deref(), Some("105"));
+            assert!(engine.db().ttl("before_exp").await >= 0);
+
+            // Key 2: INCRBY executed strictly AFTER expiration -> must create persistent key = 5.
+            engine
+                .set_with_ttl_ms("after_exp".into(), "100".into(), 60)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+            assert_eq!(engine.db().exists(&["after_exp".into()]).await, 0);
+            assert_eq!(engine.incrby("after_exp".into(), 5).await.unwrap(), 5);
+            assert_eq!(engine.db().ttl("after_exp").await, -1);
+        }
+
+        // Wait past `before_exp`'s deadline as well.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let (recovered, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
+        // Pre-expiry INCRBY must NOT resurrect as permanent "5".
+        assert_eq!(recovered.db().get("before_exp").await, None);
+        assert_eq!(recovered.db().ttl("before_exp").await, -2);
+        // Post-expiry INCRBY must remain persistent "5".
+        assert_eq!(recovered.db().get("after_exp").await.as_deref(), Some("5"));
+        assert_eq!(recovered.db().ttl("after_exp").await, -1);
+
+        cleanup_paths(&rdb_path, &aof_path);
+    }
+
+    #[tokio::test]
+    async fn ttl_r03_set_ex_then_decrby_before_and_after_expiry_recovery() {
+        let (rdb_path, aof_path) = unique_paths("ttl_r03");
+        {
+            let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+                .await
+                .unwrap();
+
+            engine
+                .set_with_ttl_ms("before_exp".into(), "100".into(), 180)
+                .await
+                .unwrap();
+            assert_eq!(engine.db().exists(&["before_exp".into()]).await, 1);
+            assert_eq!(engine.decrby("before_exp".into(), 5).await.unwrap(), 95);
+
+            engine
+                .set_with_ttl_ms("after_exp".into(), "100".into(), 60)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+            assert_eq!(engine.db().exists(&["after_exp".into()]).await, 0);
+            assert_eq!(engine.decrby("after_exp".into(), 5).await.unwrap(), -5);
+            assert_eq!(engine.db().ttl("after_exp").await, -1);
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let (recovered, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(recovered.db().get("before_exp").await, None);
+        assert_eq!(recovered.db().ttl("before_exp").await, -2);
+        assert_eq!(recovered.db().get("after_exp").await.as_deref(), Some("-5"));
+        assert_eq!(recovered.db().ttl("after_exp").await, -1);
+
+        cleanup_paths(&rdb_path, &aof_path);
+    }
+
+    #[tokio::test]
+    async fn ttl_r04_set_ex_then_append_before_and_after_expiry_recovery() {
+        let (rdb_path, aof_path) = unique_paths("ttl_r04");
+        {
+            let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+                .await
+                .unwrap();
+
+            engine
+                .set_with_ttl_ms("before_exp".into(), "hello".into(), 180)
+                .await
+                .unwrap();
+            assert_eq!(engine.db().exists(&["before_exp".into()]).await, 1);
+            assert_eq!(
+                engine
+                    .append("before_exp".into(), "_world".into())
+                    .await
+                    .unwrap(),
+                11
+            );
+
+            engine
+                .set_with_ttl_ms("after_exp".into(), "hello".into(), 60)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+            assert_eq!(engine.db().exists(&["after_exp".into()]).await, 0);
+            assert_eq!(
+                engine
+                    .append("after_exp".into(), "_fresh".into())
+                    .await
+                    .unwrap(),
+                6
+            );
+            assert_eq!(engine.db().ttl("after_exp").await, -1);
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let (recovered, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(recovered.db().get("before_exp").await, None);
+        assert_eq!(recovered.db().ttl("before_exp").await, -2);
+        assert_eq!(
+            recovered.db().get("after_exp").await.as_deref(),
+            Some("_fresh")
+        );
+        assert_eq!(recovered.db().ttl("after_exp").await, -1);
+
+        cleanup_paths(&rdb_path, &aof_path);
+    }
+
+    #[tokio::test]
+    async fn ttl_r05_set_ex_then_extend_expiration_survives_old_deadline_on_restart() {
+        let (rdb_path, aof_path) = unique_paths("ttl_r05");
+        {
+            let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+                .await
+                .unwrap();
+            engine
+                .set_with_ttl_ms("token".into(), "v1".into(), 180)
+                .await
+                .unwrap();
+            assert_eq!(engine.db().exists(&["token".into()]).await, 1);
+            // Extend expiration to 60 seconds before the original 180ms deadline passes.
+            assert_eq!(engine.expire("token", 60).await.unwrap(), 1);
+            assert!(engine.db().ttl("token").await > 30);
+        }
+
+        // Wait past the old 180ms deadline.
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+
+        let (recovered, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(recovered.db().get("token").await.as_deref(), Some("v1"));
+        assert!(recovered.db().ttl("token").await > 30);
+
+        cleanup_paths(&rdb_path, &aof_path);
+    }
+
+    #[tokio::test]
+    async fn ttl_r06_snapshot_expiring_key_then_persist_survives_old_deadline_on_restart() {
+        let (rdb_path, aof_path) = unique_paths("ttl_r06");
+        {
+            let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+                .await
+                .unwrap();
+            engine
+                .set_with_ttl_ms("session".into(), "active".into(), 220)
+                .await
+                .unwrap();
+
+            // Take RDB snapshot while the expiring key is active.
+            let saved = engine.bgsave().await.unwrap().await.unwrap().unwrap();
+            assert_eq!(saved, 1);
+
+            // PERSIST while still active, strictly after the snapshot sequence.
+            assert_eq!(engine.db().exists(&["session".into()]).await, 1);
+            assert_eq!(engine.persist("session").await.unwrap(), 1);
+            assert_eq!(engine.db().ttl("session").await, -1);
+        }
+
+        // Wait past the original 220ms deadline.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let (recovered, report) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(report.rdb_snapshot_seq, Some(1));
+        assert_eq!(report.aof_records_skipped, 1);
+        assert_eq!(report.aof_records_replayed, 1);
+        assert_eq!(
+            recovered.db().get("session").await.as_deref(),
+            Some("active")
+        );
+        assert_eq!(recovered.db().ttl("session").await, -1);
+
+        cleanup_paths(&rdb_path, &aof_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ttl_r07_reaper_running_during_delayed_persist_preserves_consistent_state() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (rdb_path, aof_path) = unique_paths("ttl_r07");
+            let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+                .await
+                .unwrap();
+
+            engine
+                .set_with_ttl_ms("session".into(), "active".into(), 120)
+                .await
+                .unwrap();
+            assert_eq!(engine.db().exists(&["session".into()]).await, 1);
+
+            // Pause PERSIST deterministically right before AOF sync_data finishes.
+            let (entered_sync, allow_finish) = engine.aof().arm_next_sync_barrier().await;
+            let persist_task = {
+                let eng = engine.clone();
+                tokio::spawn(async move { eng.persist("session").await })
+            };
+
+            // Wait until PERSIST has planned and entered AOF disk I/O.
+            entered_sync.notified().await;
+
+            // Wait past the original 120ms expiration deadline while PERSIST is in-flight.
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+
+            // 1. Explicitly run the DB reaper directly while PERSIST is still in AOF sync.
+            let purged = engine.db().purge_expired().await;
+            assert_eq!(
+                purged, 1,
+                "direct reaper should have removed the expired historical entry during AOF delay"
+            );
+
+            // 2. Also launch the serialized engine reaper concurrently; it must wait behind
+            //    mutation_gate until PERSIST commits and then purge 0 keys (no deadlock).
+            let engine_reaper = {
+                let eng = engine.clone();
+                tokio::spawn(async move { eng.purge_expired().await })
+            };
+
+            // Release the delayed AOF sync so PERSIST finishes and commits.
+            allow_finish.notify_one();
+            let res = persist_task.await.unwrap().unwrap();
+            assert_eq!(res, 1);
+            assert_eq!(engine_reaper.await.unwrap(), 0);
+
+            // Response, live state, and recovered state must all match!
+            assert_eq!(engine.db().get("session").await.as_deref(), Some("active"));
+            assert_eq!(engine.db().ttl("session").await, -1);
+            drop(engine);
+
+            let (recovered, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                recovered.db().get("session").await.as_deref(),
+                Some("active")
+            );
+            assert_eq!(recovered.db().ttl("session").await, -1);
+
+            cleanup_paths(&rdb_path, &aof_path);
+        })
+        .await
+        .expect("TTL-R07 timed out");
+    }
+
+    #[tokio::test]
+    async fn ttl_r08_repeated_recovery_produces_equivalent_logical_state() {
+        let (rdb_path, aof_path) = unique_paths("ttl_r08");
+        {
+            let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+                .await
+                .unwrap();
+
+            engine
+                .set_with_ttl_ms("persisted".into(), "keep".into(), 160)
+                .await
+                .unwrap();
+            engine.persist("persisted").await.unwrap();
+
+            engine
+                .set_with_ttl_ms("expiring_cnt".into(), "10".into(), 160)
+                .await
+                .unwrap();
+            engine.incrby("expiring_cnt".into(), 5).await.unwrap();
+
+            engine
+                .set_with_ttl_ms("extended".into(), "still_here".into(), 160)
+                .await
+                .unwrap();
+            engine.expire("extended", 120).await.unwrap();
+
+            // Key snapshotted while expiring, then persisted AFTER snapshot.
+            engine
+                .set_with_ttl_ms("post_snap_persist".into(), "saved".into(), 160)
+                .await
+                .unwrap();
+
+            engine.bgsave().await.unwrap().await.unwrap().unwrap();
+
+            engine.persist("post_snap_persist").await.unwrap();
+            engine
+                .append("persisted".into(), "_v2".into())
+                .await
+                .unwrap();
+            engine.set("plain".into(), "ok".into(), None).await.unwrap();
+
+            // Post-snapshot expiring key incremented before expiry -> must vanish after expiry.
+            engine
+                .set_with_ttl_ms("post_snap_exp".into(), "50".into(), 160)
+                .await
+                .unwrap();
+            engine.incrby("post_snap_exp".into(), 7).await.unwrap();
+        }
+
+        // Let the short 160ms deadlines expire.
+        tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+
+        let (rec1, rep1) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
+        let (rec2, rep2) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
+
+        assert_eq!(rep1, rep2);
+        assert_eq!(rec1.db().keys("*").await, rec2.db().keys("*").await);
+        for key in [
+            "persisted",
+            "expiring_cnt",
+            "extended",
+            "post_snap_persist",
+            "post_snap_exp",
+            "plain",
+        ] {
+            assert_eq!(rec1.db().get(key).await, rec2.db().get(key).await);
+            let t1 = rec1.db().ttl(key).await;
+            let t2 = rec2.db().ttl(key).await;
+            assert_eq!(t1.signum(), t2.signum());
+            assert!((t1 - t2).abs() <= 1);
+        }
+        assert_eq!(rec1.db().get("persisted").await.as_deref(), Some("keep_v2"));
+        assert_eq!(rec1.db().ttl("persisted").await, -1);
+        assert_eq!(rec1.db().get("expiring_cnt").await, None);
+        assert_eq!(
+            rec1.db().get("extended").await.as_deref(),
+            Some("still_here")
+        );
+        assert!(rec1.db().ttl("extended").await > 60);
+        assert_eq!(
+            rec1.db().get("post_snap_persist").await.as_deref(),
+            Some("saved")
+        );
+        assert_eq!(rec1.db().ttl("post_snap_persist").await, -1);
+        assert_eq!(rec1.db().get("post_snap_exp").await, None);
+        assert_eq!(rec1.db().get("plain").await.as_deref(), Some("ok"));
+
+        cleanup_paths(&rdb_path, &aof_path);
+    }
+
+    #[tokio::test]
+    async fn immediate_expiration_persists_del_and_recovers_missing() {
+        let (rdb_path, aof_path) = unique_paths("imm_exp");
+        {
+            let (engine, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+                .await
+                .unwrap();
+
+            engine.set("k1".into(), "old".into(), None).await.unwrap();
+            engine
+                .set("k1".into(), "gone".into(), Some(0))
+                .await
+                .unwrap();
+            assert_eq!(engine.db().get("k1").await, None);
+
+            engine.set("k2".into(), "alive".into(), None).await.unwrap();
+            assert_eq!(engine.expire("k2", 0).await.unwrap(), 1);
+            assert_eq!(engine.db().get("k2").await, None);
+            // EXPIRE 0 on already-missing key is a no-op returning 0.
+            assert_eq!(engine.expire("k2", 0).await.unwrap(), 0);
+        }
+
+        let (recovered, _) = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(recovered.db().get("k1").await, None);
+        assert_eq!(recovered.db().get("k2").await, None);
+
+        cleanup_paths(&rdb_path, &aof_path);
+    }
+
+    #[tokio::test]
+    async fn legacy_state_dependent_oxaof2_fails_closed_without_modifying_file() {
+        let (rdb_path, aof_path) = unique_paths("legacy_oxaof2");
+
+        for legacy_cmd in [
+            vec!["INCRBY".to_string(), "c".to_string(), "5".to_string()],
+            vec!["DECRBY".to_string(), "c".to_string(), "5".to_string()],
+            vec!["APPEND".to_string(), "s".to_string(), "x".to_string()],
+            vec!["PERSIST".to_string(), "k".to_string()],
+            vec![
+                "PEXPIREAT".to_string(),
+                "k".to_string(),
+                "9999999999999".to_string(),
+            ],
+        ] {
+            let line = crate::aof::encode_record(1, &[], &legacy_cmd);
+            std::fs::write(&aof_path, &line).unwrap();
+            let before = std::fs::read(&aof_path).unwrap();
+
+            let err = StorageEngine::open(&rdb_path, &aof_path, DbConfig::default())
+                .await
+                .err()
+                .expect("legacy state-dependent OXAOF2 command must fail closed");
+            assert!(
+                err.to_string().contains("legacy state-dependent command"),
+                "unexpected error: {}",
+                err
+            );
+            // Existing persistence file must remain untouched.
+            assert_eq!(std::fs::read(&aof_path).unwrap(), before);
+        }
 
         cleanup_paths(&rdb_path, &aof_path);
     }

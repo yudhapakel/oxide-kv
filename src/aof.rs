@@ -35,6 +35,8 @@ struct AofInner {
     faulted: Option<String>,
     #[cfg(test)]
     next_fault: AofFaultMode,
+    #[cfg(test)]
+    next_sync_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 #[derive(Clone)]
@@ -331,6 +333,8 @@ impl Aof {
                 faulted: None,
                 #[cfg(test)]
                 next_fault: AofFaultMode::None,
+                #[cfg(test)]
+                next_sync_barrier: None,
             })),
         })
     }
@@ -348,6 +352,20 @@ impl Aof {
     #[cfg(test)]
     pub async fn set_next_fault(&self, mode: AofFaultMode) {
         self.inner.lock().await.next_fault = mode;
+    }
+
+    /// Install a one-shot deterministic synchronization barrier paused inside the
+    /// next `append_record` right before `sync_data()` completes.
+    /// Returns `(entered_sync, allow_finish)`.
+    #[cfg(test)]
+    pub async fn arm_next_sync_barrier(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let allow = Arc::new(tokio::sync::Notify::new());
+        self.inner.lock().await.next_sync_barrier =
+            Some((Arc::clone(&entered), Arc::clone(&allow)));
+        (entered, allow)
     }
 
     /// Durably append one framed AOF v2 record (`write_all` + `flush` + `sync_data`).
@@ -376,6 +394,8 @@ impl Aof {
 
         #[cfg(test)]
         let fault = std::mem::replace(&mut inner.next_fault, AofFaultMode::None);
+        #[cfg(test)]
+        let sync_barrier = inner.next_sync_barrier.take();
 
         #[cfg(test)]
         if fault == AofFaultMode::FailBeforeWrite {
@@ -406,6 +426,12 @@ impl Aof {
             #[cfg(test)]
             if fault == AofFaultMode::FailOnSync {
                 return Err(io::Error::other("injected AOF sync_data failure"));
+            }
+
+            #[cfg(test)]
+            if let Some((entered, allow)) = sync_barrier {
+                entered.notify_one();
+                allow.notified().await;
             }
 
             inner.file.sync_data().await?;
